@@ -36,10 +36,12 @@ export default function SourcesSettings({
   onToggle,
   onRefresh,
   onRemove,
+  onAddLegal,
 }) {
   const [url, setUrl] = useState("");
   const [error, setError] = useState("");
   const [adding, setAdding] = useState(false);
+  const [addingLegal, setAddingLegal] = useState(false);
   const [busy, setBusy] = useState(() => new Set());
   const [confirmRemove, setConfirmRemove] = useState(null);
   const fileInput = useRef(null);
@@ -72,6 +74,19 @@ export default function SourcesSettings({
       setError(submitError.message);
     } finally {
       setAdding(false);
+    }
+  };
+
+  const addLegal = async () => {
+    if (addingLegal) return;
+    setAddingLegal(true);
+    setError("");
+    try {
+      await onAddLegal();
+    } catch (legalError) {
+      setError(legalError.message);
+    } finally {
+      setAddingLegal(false);
     }
   };
 
@@ -140,6 +155,21 @@ export default function SourcesSettings({
           JSON-манифесты Hydra Launcher. Игры включённых источников сразу
           появляются в основной библиотеке и поиске.
         </p>
+      </div>
+
+      <div className="source-legal-row">
+        <button
+          type="button"
+          className="glass-button"
+          disabled={addingLegal}
+          onClick={addLegal}
+        >
+          {addingLegal ? <span className="spinner" /> : <span>+</span>}
+          <span>{addingLegal ? "Добавляем…" : "Бесплатный PC-источник"}</span>
+        </button>
+        <span className="source-legal-hint">
+          Hydra JSON · open-source игры · реальная оффлайн-загрузка
+        </span>
       </div>
 
       <form className="source-add-form" onSubmit={submit}>

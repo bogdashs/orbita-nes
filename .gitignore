@@ -15,5 +15,11 @@
 !roms/README.md
 !roms/tests/README.md
 
+# Downloaded games and archives stay local.
+/games/pc/
+/games/ps4/
+/roms/ps4/
+*.part
+
 .DS_Store
 *.swp

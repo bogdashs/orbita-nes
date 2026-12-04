@@ -1,0 +1,14 @@
+{
+  "name": "Orbita Open-Source PC",
+  "downloads": [
+    {
+      "title": "Teeworlds",
+      "platform": "pc",
+      "uris": [
+        "https://github.com/teeworlds/teeworlds/releases/download/0.7.5/teeworlds-0.7.5-linux_x86_64.tar.gz"
+      ],
+      "fileSize": "8.6 MB",
+      "uploadDate": "2024-01-01"
+    }
+  ]
+}

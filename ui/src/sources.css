@@ -11,6 +11,24 @@
   gap: 10px;
 }
 
+.source-legal-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: -4px;
+}
+
+.source-legal-row .glass-button {
+  gap: 7px;
+}
+
+.source-legal-hint {
+  color: rgba(255, 255, 255, 0.28);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .source-add-input {
   width: 100%;
   min-width: 0;

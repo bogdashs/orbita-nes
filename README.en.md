@@ -148,6 +148,13 @@ If the source host has a bot check, download the manifest manually and paste its
 contents into the source field, or use the "From JSON file" button. Local JSON
 needs no network access.
 
+The **"Free PC source"** button adds a bundled Hydra manifest with the
+open-source game Teeworlds. The downloader fetches the archive, extracts it to
+`games/pc` (PC) or `roms/ps4` (PS4), validates a launcher / `eboot.bin`, and adds
+the game to the local library. Offline downloads are limited to direct HTTPS
+links from GitHub / GitLab / Codeberg; magnet links and arbitrary mirrors remain
+external links.
+
 ## Controls
 
 ### Library and catalog

@@ -871,6 +871,7 @@ function Settings({
   onToggleSource,
   onRefreshSource,
   onRemoveSource,
+  onAddLegalSource,
 }) {
   const [section, setSection] = useState("general");
   return (
@@ -995,6 +996,7 @@ function Settings({
             onToggle={onToggleSource}
             onRefresh={onRefreshSource}
             onRemove={onRemoveSource}
+            onAddLegal={onAddLegalSource}
           />
         ) : (
           <RunnerSettings
@@ -1135,6 +1137,7 @@ export default function App() {
   const [runnerConfig, setRunnerConfig] = useState({ runners: [], path: "" });
   const [sources, setSources] = useState([]);
   const [sourcesPath, setSourcesPath] = useState("");
+  const [sourceDownloads, setSourceDownloads] = useState({});
   const [gameIndex, setGameIndex] = useState(0);
   const [catalogIndex, setCatalogIndex] = useState(0);
   const [settings, setSettings] = useState({ mute: false, fullscreen: false });
@@ -1158,6 +1161,7 @@ export default function App() {
   const searchInputRef = useRef(null);
   const libraryGeneration = useRef(0);
   const catalogLoading = useRef(false);
+  const notifiedInstalled = useRef(new Set());
 
   const displayGames = useMemo(
     () =>
@@ -1179,12 +1183,49 @@ export default function App() {
         const installedGame = item.installed
           ? gameByFile.get(item.file)
           : null;
-        return {
+        const value = {
           ...item,
           cover: installedGame?.cover || coverFor(item),
         };
+        const download = sourceDownloads[item.id];
+        if (!item.remote || !download) return value;
+        if (download.status === "downloading") {
+          return {
+            ...value,
+            status: "downloading",
+            progress:
+              download.total > 0
+                ? Math.min(1, download.received / download.total)
+                : 0,
+            installed: false,
+            error: null,
+          };
+        }
+        if (download.status === "installed") {
+          return {
+            ...value,
+            status: "installed",
+            installed: true,
+            progress: 1,
+            game_id: download.game_id || value.game_id,
+            file: download.path
+              ? download.path.split("/").pop()
+              : value.file,
+            error: null,
+          };
+        }
+        if (download.status === "failed") {
+          return {
+            ...value,
+            status: "failed",
+            progress: 0,
+            installed: false,
+            error: download.error || "Ошибка загрузки",
+          };
+        }
+        return value;
       }),
-    [catalog, gameByFile],
+    [catalog, gameByFile, sourceDownloads],
   );
   const selectedItem = displayCatalog[catalogIndex] || null;
   const activeItem = tab === "catalog" ? selectedItem : selectedGame;
@@ -1391,6 +1432,12 @@ export default function App() {
       })
       .catch(() => {});
 
+    api.sourceDownloads()
+      .then((data) => {
+        if (alive) setSourceDownloads(data.downloads || {});
+      })
+      .catch(() => {});
+
     return () => {
       alive = false;
     };
@@ -1513,6 +1560,43 @@ export default function App() {
     }, 900);
     return () => clearInterval(id);
   }, [coverMissing, coverGameIndex, refreshGameAt]);
+
+  const sourceDownloadActive = Object.values(sourceDownloads).some(
+    (download) => download.status === "downloading",
+  );
+
+  useEffect(() => {
+    if (!sourceDownloadActive) return undefined;
+    let alive = true;
+    const id = setInterval(async () => {
+      try {
+        const data = await api.sourceDownloads();
+        if (!alive) return;
+        const next = data.downloads || {};
+        const newlyInstalled = [];
+        for (const [gameId, status] of Object.entries(next)) {
+          if (
+            status.status === "installed" &&
+            !notifiedInstalled.current.has(gameId)
+          ) {
+            notifiedInstalled.current.add(gameId);
+            newlyInstalled.push(gameId);
+          }
+        }
+        setSourceDownloads((current) => ({ ...current, ...next }));
+        if (newlyInstalled.length) {
+          await loadGames();
+          showToast("Игра скачана");
+        }
+      } catch {
+        /* keep the last known download state */
+      }
+    }, 700);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, [sourceDownloadActive, loadGames, showToast]);
 
   const downloading = catalog.some((item) => item.status === "downloading");
 
@@ -1748,6 +1832,49 @@ export default function App() {
     [busy, showToast],
   );
 
+  const startSourceDownload = useCallback(
+    async (item) => {
+      if (!item?.id) return;
+      try {
+        await api.startSourceDownload(item.id);
+        setSourceDownloads((current) => ({
+          ...current,
+          [item.id]: { status: "downloading", received: 0, total: 0 },
+        }));
+        showToast("Загрузка началась");
+      } catch (error) {
+        showToast(error.message);
+      }
+    },
+    [showToast],
+  );
+
+  const activateSource = useCallback(
+    (item) => {
+      if (!item) return;
+      if (item.status === "installed") {
+        if (item.game_id || item.file) {
+          launch({
+            id: item.game_id,
+            file: item.file,
+            platform: item.platform || "pc",
+            title: item.title,
+          });
+        } else {
+          showToast("Скачанная игра не найдена — обнови каталог");
+        }
+        return;
+      }
+      if (item.status === "downloading") return;
+      if (item.downloadable) {
+        startSourceDownload(item);
+      } else {
+        copyMagnet(item);
+      }
+    },
+    [launch, startSourceDownload, copyMagnet, showToast],
+  );
+
   const confirm = useCallback(() => {
     if (menuOpen || addOpen || running) return;
     if (tab === "games") {
@@ -1760,7 +1887,7 @@ export default function App() {
     }
     if (tab === "catalog" && selectedItem) {
       if (selectedItem.remote) {
-        copyMagnet(selectedItem);
+        activateSource(selectedItem);
         return;
       }
       if (selectedItem.status === "installed") {
@@ -1788,6 +1915,7 @@ export default function App() {
     launch,
     download,
     copyMagnet,
+    activateSource,
     showToast,
   ]);
 
@@ -1901,6 +2029,14 @@ export default function App() {
     },
     [applySourcesResult, loadCatalog, showToast],
   );
+
+  const addLegalSource = useCallback(async () => {
+    const result = await api.addLegalSource();
+    applySourcesResult(result);
+    await loadCatalog();
+    showToast("Бесплатный PC-источник добавлен");
+    return result;
+  }, [applySourcesResult, loadCatalog, showToast]);
 
   const addManualGame = useCallback(
     async (game) => {
@@ -2085,12 +2221,42 @@ export default function App() {
   const catalogAction = (() => {
     if (!selectedItem) return null;
     if (selectedItem.remote) {
+      if (selectedItem.status === "downloading") {
+        return {
+          label:
+            selectedItem.progress > 0
+              ? `Загрузка ${Math.round(selectedItem.progress * 100)}%`
+              : "Скачивается…",
+          disabled: true,
+          icon: <DownloadIcon />,
+        };
+      }
+      if (selectedItem.status === "installed") {
+        return {
+          label: running ? "Игра запущена" : "Играть",
+          disabled: !!running,
+          icon: <PlayIcon />,
+          action: () => activateSource(selectedItem),
+        };
+      }
+      if (selectedItem.status === "failed") {
+        return {
+          label: "Повторить",
+          disabled: false,
+          icon: <DownloadIcon />,
+          action: () => activateSource(selectedItem),
+        };
+      }
       const link = sourceLink(selectedItem);
       return {
-        label: link ? "Скачать" : "Нет ссылки",
-        disabled: !link,
+        label: selectedItem.downloadable
+          ? "Скачать"
+          : link
+            ? "Ссылка"
+            : "Нет ссылки",
+        disabled: !selectedItem.downloadable && !link,
         icon: <DownloadIcon />,
-        action: () => copyMagnet(selectedItem),
+        action: () => activateSource(selectedItem),
       };
     }
     if (selectedItem.status === "downloading") {
@@ -2166,6 +2332,7 @@ export default function App() {
           onToggleSource={toggleSource}
           onRefreshSource={refreshSource}
           onRemoveSource={removeSource}
+          onAddLegalSource={addLegalSource}
         />
       ) : (
         <>

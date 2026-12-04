@@ -94,6 +94,37 @@ struct FetchedManifest {
     manifest: HydraManifest,
 }
 
+const LEGAL_PC_MANIFEST: &str = include_str!("../sources/orbita-freeware-pc.json");
+
+/// A verified freeware source shipped with Orbita. It contains direct HTTPS
+/// downloads for open-source PC games.
+pub fn add_legal_pc_source() -> Result<SourcesConfig> {
+    add_source(LEGAL_PC_MANIFEST)
+}
+
+/// Only allow direct HTTPS downloads from known open-source hosting hosts.
+/// This keeps the offline downloader useful for legal freeware while magnet
+/// and arbitrary mirrors remain link-only.
+pub fn is_allowed_download_url(uri: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    matches!(
+        parsed.host_str(),
+        Some(
+            "github.com"
+                | "raw.githubusercontent.com"
+                | "objects.githubusercontent.com"
+                | "codeload.github.com"
+                | "gitlab.com"
+                | "codeberg.org"
+        )
+    )
+}
+
 pub fn config_path() -> PathBuf {
     config::path("sources.json")
 }

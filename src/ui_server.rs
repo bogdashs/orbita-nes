@@ -1,12 +1,13 @@
-use std::collections::HashSet;
-use std::io::Write;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::write::GzEncoder;
@@ -53,6 +54,14 @@ struct RunningGame {
     platform: library::Platform,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum SourceDownloadStatus {
+    Downloading { received: u64, total: u64 },
+    Installed { path: String, game_id: String },
+    Failed { error: String },
+}
+
 struct AppState {
     dirs: Vec<PathBuf>,
     scale: u32,
@@ -63,6 +72,7 @@ struct AppState {
     games: Mutex<Vec<library::GameInfo>>,
     runners: Mutex<runners::RunnerConfig>,
     sources: Mutex<sources::SourcesRuntime>,
+    source_downloads: Mutex<HashMap<String, SourceDownloadStatus>>,
     source_ops: Mutex<()>,
     cover_queue: Mutex<HashSet<String>>,
     cover_tx: Sender<games::GameInfo>,
@@ -109,6 +119,7 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
         games: Mutex::new(initial_games),
         runners: Mutex::new(runner_config),
         sources: Mutex::new(sources_runtime),
+        source_downloads: Mutex::new(HashMap::new()),
         source_ops: Mutex::new(()),
         cover_queue: Mutex::new(HashSet::new()),
         cover_tx,
@@ -377,6 +388,41 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
                 sources::remove_source(&values.id)
             };
             respond_sources_result(request, state, result)
+        }
+        (Method::Get, "/api/sources/downloads") => {
+            let downloads = state.source_downloads.lock().unwrap().clone();
+            respond_json(request, StatusCode(200), json!({"downloads": downloads}))
+        }
+        (Method::Post, "/api/sources/add-legal") => {
+            let result = {
+                let _operation = state.source_ops.lock().unwrap();
+                sources::add_legal_pc_source()
+            };
+            respond_sources_result(request, state, result)
+        }
+        (Method::Post, "/api/sources/download") => {
+            #[derive(Deserialize)]
+            struct DownloadSource {
+                id: String,
+            }
+            let values: DownloadSource = match serde_json::from_str(&body) {
+                Ok(values) => values,
+                Err(error) => {
+                    return respond_json(
+                        request,
+                        StatusCode(400),
+                        json!({"ok": false, "error": format!("bad request: {error}")}),
+                    )
+                }
+            };
+            match start_source_download(state, &values.id) {
+                Ok(()) => respond_json(request, StatusCode(200), json!({"ok": true})),
+                Err(error) => respond_json(
+                    request,
+                    StatusCode(409),
+                    json!({"ok": false, "error": error.to_string()}),
+                ),
+            }
         }
         (Method::Get, "/api/search") => {
             respond_json(request, StatusCode(200), search_payload(state, &url))
@@ -881,6 +927,11 @@ fn source_game_json(game: &sources::SourceGame) -> Value {
         "source_name": game.source_name,
         "magnet": game.magnet,
         "download_uri": game.download_uri,
+        "downloadable": game
+            .download_uri
+            .as_deref()
+            .map(sources::is_allowed_download_url)
+            .unwrap_or(false),
         "file_size": game.file_size,
         "upload_date": game.upload_date,
     })
@@ -1103,6 +1154,7 @@ fn store_payload(state: &AppState, url: &str) -> Value {
 
     let local = state.games.lock().unwrap();
     let sources = state.sources.lock().unwrap();
+    let downloads = state.source_downloads.lock().unwrap();
     let mut seen_titles: HashSet<String> = local
         .iter()
         .map(|game| catalog_title_key(&game.title))
@@ -1113,7 +1165,9 @@ fn store_payload(state: &AppState, url: &str) -> Value {
     let mut remote: Vec<&sources::SourceGame> = sources
         .games
         .iter()
-        .filter(|game| seen_titles.insert(catalog_title_key(&game.title)))
+        .filter(|game| {
+            downloads.contains_key(&game.id) || seen_titles.insert(catalog_title_key(&game.title))
+        })
         .collect();
     remote.sort_by_key(|game| game.title.to_lowercase());
 
@@ -1139,7 +1193,7 @@ fn store_payload(state: &AppState, url: &str) -> Value {
         page.extend(
             remote[remote_start..remote_end]
                 .iter()
-                .map(|game| source_store_item_json(game)),
+                .map(|game| source_store_item_json(game, downloads.get(&game.id))),
         );
     }
 
@@ -1152,14 +1206,17 @@ fn store_payload(state: &AppState, url: &str) -> Value {
     })
 }
 
-fn source_store_item_json(game: &sources::SourceGame) -> Value {
+fn source_store_item_json(
+    game: &sources::SourceGame,
+    download: Option<&SourceDownloadStatus>,
+) -> Value {
     let size = if game.file_size.trim().is_empty() {
         "—".to_string()
     } else {
         game.file_size.clone()
     };
     let description = format!("Игра из источника «{}».", game.source_name);
-    json!({
+    let mut value = json!({
         "id": game.id,
         "title": game.title,
         "platform": game.platform.as_str(),
@@ -1186,9 +1243,464 @@ fn source_store_item_json(game: &sources::SourceGame) -> Value {
         "source_name": game.source_name,
         "magnet": game.magnet,
         "download_uri": game.download_uri,
+        "downloadable": game
+            .download_uri
+            .as_deref()
+            .map(sources::is_allowed_download_url)
+            .unwrap_or(false),
         "file_size": game.file_size,
         "upload_date": game.upload_date,
-    })
+    });
+    match download {
+        Some(SourceDownloadStatus::Downloading { received, total }) => {
+            value["status"] = json!("downloading");
+            value["progress"] = json!((*received as f64 / (*total).max(1) as f64).clamp(0.0, 1.0));
+        }
+        Some(SourceDownloadStatus::Installed { path, game_id }) => {
+            value["status"] = json!("installed");
+            value["installed"] = json!(true);
+            value["progress"] = json!(1.0);
+            value["game_id"] = json!(game_id);
+            value["file"] = Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| json!(name))
+                .unwrap_or(Value::Null);
+        }
+        Some(SourceDownloadStatus::Failed { error }) => {
+            value["status"] = json!("failed");
+            value["error"] = json!(error);
+        }
+        None => {}
+    }
+    value
+}
+
+fn start_source_download(state: &Arc<AppState>, id: &str) -> Result<()> {
+    let game = state
+        .sources
+        .lock()
+        .unwrap()
+        .games
+        .iter()
+        .find(|game| game.id == id)
+        .cloned()
+        .context("игра источника не найдена")?;
+    let uri = game
+        .download_uri
+        .clone()
+        .context("у этой игры нет прямой ссылки для скачивания")?;
+    if !sources::is_allowed_download_url(&uri) {
+        bail!(
+            "оффлайн-загрузка разрешена только для открытых HTTPS-источников \
+             (GitHub / GitLab / Codeberg); magnet-ссылки не поддерживаются"
+        );
+    }
+    if !matches!(
+        game.platform,
+        library::Platform::Pc | library::Platform::Ps4
+    ) {
+        bail!("оффлайн-загрузка поддерживает только PC и PS4");
+    }
+    {
+        let mut downloads = state.source_downloads.lock().unwrap();
+        if let Some(status) = downloads.get(id) {
+            match status {
+                SourceDownloadStatus::Downloading { .. } => bail!("эта игра уже скачивается"),
+                SourceDownloadStatus::Installed { .. } => bail!("эта игра уже скачана"),
+                SourceDownloadStatus::Failed { .. } => {}
+            }
+        }
+        downloads.insert(
+            id.to_string(),
+            SourceDownloadStatus::Downloading {
+                received: 0,
+                total: 0,
+            },
+        );
+    }
+    let root = match game.platform {
+        library::Platform::Pc => PathBuf::from("games/pc"),
+        library::Platform::Ps4 => PathBuf::from("roms/ps4"),
+        library::Platform::Nes => bail!("NES-загрузка отключена"),
+    };
+    let destination = unique_download_dir(&root, &game.title);
+    let state = Arc::clone(state);
+    let id = id.to_string();
+    thread::spawn(
+        move || match download_source_game(&state, &id, &game, &uri, &destination) {
+            Ok((launch, game_id)) => {
+                rescan_games(&state);
+                let status = SourceDownloadStatus::Installed {
+                    path: launch.display().to_string(),
+                    game_id,
+                };
+                state
+                    .source_downloads
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), status);
+                eprintln!(
+                    "ui: source download installed {} -> {}",
+                    game.title,
+                    launch.display()
+                );
+            }
+            Err(error) => {
+                eprintln!("ui: source download failed for {}: {error:#}", game.title);
+                let _ = std::fs::remove_dir_all(&destination);
+                state.source_downloads.lock().unwrap().insert(
+                    id,
+                    SourceDownloadStatus::Failed {
+                        error: format!("{error:#}"),
+                    },
+                );
+            }
+        },
+    );
+    Ok(())
+}
+
+fn download_source_game(
+    state: &Arc<AppState>,
+    id: &str,
+    game: &sources::SourceGame,
+    uri: &str,
+    destination: &Path,
+) -> Result<(PathBuf, String)> {
+    const MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(180))
+        .user_agent(concat!("orbita/", env!("CARGO_PKG_VERSION")))
+        .build();
+    let response = agent.get(uri).call().map_err(|error| match error {
+        ureq::Error::Status(code, _) => anyhow!("сервер вернул HTTP {code}"),
+        other => anyhow!("сеть недоступна: {other}"),
+    })?;
+    let total = response
+        .header("Content-Length")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    if total > MAX_BYTES {
+        bail!("файл слишком большой для встроенного загрузчика");
+    }
+    let temp = std::env::temp_dir().join(format!(
+        "orbita-source-{}-{}.part",
+        sanitize_component(id),
+        std::process::id()
+    ));
+    std::fs::create_dir_all(destination)
+        .with_context(|| format!("cannot create {}", destination.display()))?;
+    let mut output =
+        File::create(&temp).with_context(|| format!("cannot create {}", temp.display()))?;
+    let mut reader = response.into_reader();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut received = 0u64;
+    let mut last_report = Instant::now();
+    loop {
+        let read = reader.read(&mut buffer).context("ошибка загрузки файла")?;
+        if read == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..read])
+            .context("ошибка записи файла")?;
+        received += read as u64;
+        if received > MAX_BYTES {
+            let _ = std::fs::remove_file(&temp);
+            bail!("файл слишком большой для встроенного загрузчика");
+        }
+        if last_report.elapsed() >= Duration::from_millis(120) {
+            state.source_downloads.lock().unwrap().insert(
+                id.to_string(),
+                SourceDownloadStatus::Downloading { received, total },
+            );
+            last_report = Instant::now();
+        }
+    }
+    output.flush()?;
+    drop(output);
+    state.source_downloads.lock().unwrap().insert(
+        id.to_string(),
+        SourceDownloadStatus::Downloading {
+            received,
+            total: total.max(received),
+        },
+    );
+
+    let lower = url::Url::parse(uri)
+        .ok()
+        .map(|url| url.path().to_lowercase())
+        .unwrap_or_default();
+    let extract_result = if lower.ends_with(".zip") {
+        run_extract("unzip", &["-q", "-o"], &temp, destination)
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        run_tar(&["-xzf"], &temp, destination)
+    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        run_tar(&["-xJf"], &temp, destination)
+    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
+        run_tar(&["-xjf"], &temp, destination)
+    } else if lower.ends_with(".tar") {
+        run_tar(&["-xf"], &temp, destination)
+    } else if lower.ends_with(".7z") {
+        run_7z(&temp, destination)
+    } else if lower.ends_with(".rar") {
+        run_unrar(&temp, destination)
+    } else if lower.ends_with(".pkg") {
+        bail!("PS4 .pkg пока не поддерживается — нужен архив с eboot.bin")
+    } else {
+        let filename = url::Url::parse(uri)
+            .ok()
+            .and_then(|url| {
+                url.path_segments()
+                    .and_then(|segments| segments.last())
+                    .map(str::to_string)
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("{}.bin", sanitize_component(&game.title)));
+        let target = destination.join(sanitize_component(&filename));
+        std::fs::copy(&temp, &target)
+            .with_context(|| format!("cannot write {}", target.display()))?;
+        if target.extension().and_then(|value| value.to_str()) != Some("bin") {
+            let _ = make_executable(&target);
+        }
+        Ok(())
+    };
+    let _ = std::fs::remove_file(&temp);
+    extract_result?;
+
+    match game.platform {
+        library::Platform::Pc => {
+            let launcher = ensure_pc_launcher(destination)?;
+            let game_id = library::id_for(&launcher);
+            Ok((launcher, game_id))
+        }
+        library::Platform::Ps4 => {
+            let eboot = find_named_file(destination, "eboot.bin")
+                .context("в архиве нет eboot.bin; PS4 .pkg пока не поддерживается")?;
+            let game_id = library::id_for(&eboot);
+            Ok((eboot, game_id))
+        }
+        library::Platform::Nes => bail!("NES-загрузка отключена"),
+    }
+}
+
+fn run_tar(flags: &[&str], archive: &Path, destination: &Path) -> Result<()> {
+    let mut command = Command::new("tar");
+    command.args(flags).arg(archive).arg("-C").arg(destination);
+    run_extract_command(command, "tar")
+}
+
+fn run_extract(tool: &str, flags: &[&str], archive: &Path, destination: &Path) -> Result<()> {
+    let mut command = Command::new(tool);
+    command.args(flags).arg(archive).arg("-d").arg(destination);
+    run_extract_command(command, tool)
+}
+
+fn run_7z(archive: &Path, destination: &Path) -> Result<()> {
+    for tool in ["7z", "7za"] {
+        let mut command = Command::new(tool);
+        command
+            .arg("x")
+            .arg("-y")
+            .arg(format!("-o{}", destination.display()))
+            .arg(archive);
+        if command.output().is_ok() {
+            return run_extract_command(command, tool);
+        }
+    }
+    bail!("для .7z нужен 7z/7za в PATH")
+}
+
+fn run_unrar(archive: &Path, destination: &Path) -> Result<()> {
+    let mut command = Command::new("unrar");
+    command.arg("x").arg("-o+").arg(archive).arg(destination);
+    run_extract_command(command, "unrar")
+}
+
+fn run_extract_command(mut command: Command, name: &str) -> Result<()> {
+    let output = command
+        .output()
+        .with_context(|| format!("не найден распаковщик {name}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("{name} завершился с ошибкой: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+fn ensure_pc_launcher(destination: &Path) -> Result<PathBuf> {
+    let direct = destination.join("start.sh");
+    if direct.is_file() {
+        let _ = make_executable(&direct);
+        return Ok(direct);
+    }
+    let binary =
+        find_pc_binary(destination).context("в архиве не найден исполняемый файл для PC")?;
+    let relative = binary.strip_prefix(destination).unwrap_or(&binary);
+    let parent = relative.parent().unwrap_or(Path::new(""));
+    let name = relative
+        .file_name()
+        .and_then(|value| value.to_str())
+        .context("некорректное имя исполняемого файла")?;
+    let mut script = String::from("#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\n");
+    if !parent.as_os_str().is_empty() {
+        script.push_str(&format!("cd {} || exit 1\n", shell_quote(parent)));
+    }
+    script.push_str(&format!(
+        "exec {} \"$@\"\n",
+        shell_quote(&Path::new(".").join(name))
+    ));
+    std::fs::write(&direct, script)
+        .with_context(|| format!("cannot write {}", direct.display()))?;
+    make_executable(&direct)?;
+    Ok(direct)
+}
+
+fn find_pc_binary(root: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    collect_files(root, 0, &mut candidates);
+    candidates
+        .into_iter()
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default()
+                .to_lowercase();
+            let extension = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default()
+                .to_lowercase();
+            if matches!(
+                extension.as_str(),
+                "so" | "dll" | "pak" | "desktop" | "txt" | "cfg"
+            ) || name.contains("srv")
+                || name.contains("server")
+                || name.contains("crash")
+                || name.contains("unins")
+            {
+                return false;
+            }
+            matches!(extension.as_str(), "sh" | "appimage" | "exe")
+                || name == "apprun"
+                || is_executable(path)
+        })
+        .max_by_key(|path| {
+            let name = path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default()
+                .to_lowercase();
+            let extension = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default()
+                .to_lowercase();
+            let mut score = 0;
+            if name.len() >= 3 && root.to_string_lossy().to_lowercase().contains(&name) {
+                score += 20;
+            }
+            if matches!(extension.as_str(), "appimage" | "sh" | "exe") {
+                score += 15;
+            }
+            if is_executable(path) {
+                score += 5;
+            }
+            score
+        })
+}
+
+fn collect_files(root: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+    if depth > 5 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "__MACOSX" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_files(&path, depth + 1, files);
+        } else if path.is_file() {
+            files.push(path);
+        }
+    }
+}
+
+fn find_named_file(root: &Path, name: &str) -> Option<PathBuf> {
+    let mut files = Vec::new();
+    collect_files(root, 0, &mut files);
+    files
+        .into_iter()
+        .find(|path| path.file_name().and_then(|value| value.to_str()) == Some(name))
+}
+
+fn unique_download_dir(root: &Path, title: &str) -> PathBuf {
+    let base = sanitize_component(title);
+    let _ = std::fs::create_dir_all(root);
+    let mut candidate = root.join(&base);
+    let mut index = 2;
+    while candidate.exists() {
+        candidate = root.join(format!("{base}-{index}"));
+        index += 1;
+    }
+    candidate
+}
+
+fn sanitize_component(value: &str) -> String {
+    let mut output = String::new();
+    for character in value.chars() {
+        if character.is_alphanumeric() || matches!(character, ' ' | '-' | '_' | '.') {
+            output.push(character);
+        } else {
+            output.push('_');
+        }
+    }
+    let output = output.split_whitespace().collect::<Vec<_>>().join(" ");
+    if output.is_empty() {
+        "Game".to_string()
+    } else {
+        output
+    }
+}
+
+fn shell_quote(path: &Path) -> String {
+    let value = path.to_string_lossy().replace('\'', "'\\''");
+    format!("'{value}'")
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn runners_payload(config: &runners::RunnerConfig) -> Value {

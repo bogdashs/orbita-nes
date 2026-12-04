@@ -67,6 +67,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ id }),
     }),
+  addLegalSource: () =>
+    request("/api/sources/add-legal", {
+      method: "POST",
+      body: "{}",
+    }),
+  startSourceDownload: (id) =>
+    request("/api/sources/download", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+  sourceDownloads: () => request("/api/sources/downloads"),
   addGame: (game) =>
     request("/api/library/add", {
       method: "POST",

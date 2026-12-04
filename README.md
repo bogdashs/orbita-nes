@@ -1,3 +1,5 @@
+[Русский](README.md) · [English](README.en.md)
+
 # Orbita
 
 Нативный эмулятор NES / Dendy для Linux: **Rust + SDL2 + rodio** и отдельный

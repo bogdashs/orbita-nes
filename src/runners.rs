@@ -407,6 +407,7 @@ mod command_tests {
             battery: false,
             installer: false,
             incomplete: false,
+            launch_flags: Vec::new(),
             proton_prefix: None,
         }
     }

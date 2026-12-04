@@ -85,6 +85,9 @@ pub struct GameInfo {
     pub installer: bool,
     /// Missing or partially downloaded files: do not launch this entry.
     pub incomplete: bool,
+    /// Suspicious things about the selected executable (crash handler,
+    /// installer, tiny helper). Shown as red flags in the UI.
+    pub launch_flags: Vec<String>,
     /// Proton compat-data directory (`.../pfx` parent) for games installed
     /// inside a Proton prefix. The launcher reuses it instead of creating a
     /// fresh prefix.
@@ -239,6 +242,7 @@ pub fn scan(nes_dirs: &[PathBuf]) -> Vec<GameInfo> {
             battery: entry.battery,
             installer: false,
             incomplete: false,
+            launch_flags: Vec::new(),
             proton_prefix: None,
         };
         entries.insert((Platform::Nes, key), game);
@@ -430,6 +434,7 @@ fn insert_ps4(dir: &Path, entries: &mut HashMap<(Platform, String), GameInfo>) {
         battery: false,
         installer: false,
         incomplete: false,
+        launch_flags: Vec::new(),
         proton_prefix: None,
     };
     entries.insert((Platform::Ps4, canonical_string(&game.path)), game);
@@ -461,7 +466,7 @@ fn walk_pc(
             candidates.push(path);
         }
     }
-    candidates.sort_by_key(|path| pc_priority(path));
+    sort_pc_candidates(dir, &mut candidates);
 
     if !is_root && candidates.is_empty() {
         if let Some(setup) = find_repack_setup(dir) {
@@ -504,7 +509,7 @@ pub fn pc_launch_path(dir: &Path) -> Option<PathBuf> {
             candidates.push(path);
         }
     }
-    candidates.sort_by_key(|path| pc_priority(path));
+    sort_pc_candidates(dir, &mut candidates);
     candidates.into_iter().next()
 }
 
@@ -524,7 +529,7 @@ fn insert_pc(dir: &Path, launch: &Path, entries: &mut HashMap<(Platform, String)
     let title = if generic {
         title_from_path(dir)
     } else {
-        games::prettify_title(stem)
+        pc_launch_title(dir, stem)
     };
     let cover = discover_cover(dir);
     let size_kb = fs::metadata(launch)
@@ -551,6 +556,7 @@ fn insert_pc(dir: &Path, launch: &Path, entries: &mut HashMap<(Platform, String)
         battery: false,
         installer: false,
         incomplete,
+        launch_flags: pc_launch_flags(launch),
         proton_prefix: None,
     };
     entries.insert((Platform::Pc, canonical_string(&game.path)), game);
@@ -588,6 +594,7 @@ fn insert_pc_installer(
         battery: false,
         installer: true,
         incomplete,
+        launch_flags: Vec::new(),
         proton_prefix: None,
     };
     entries.insert((Platform::Pc, canonical_string(&game.path)), game);
@@ -688,6 +695,192 @@ fn pc_priority(path: &Path) -> u8 {
     }
 }
 
+/// Pick the launch file inside one game folder. Extension preference stays
+/// first (AppImage before exe before shell script), then the executable whose
+/// name matches the folder wins over helpers, launchers and crash handlers.
+fn sort_pc_candidates(dir: &Path, candidates: &mut [PathBuf]) {
+    candidates.sort_by(|a, b| {
+        pc_priority(a)
+            .cmp(&pc_priority(b))
+            .then_with(|| pc_candidate_rank(dir, b).cmp(&pc_candidate_rank(dir, a)))
+            .then_with(|| a.cmp(b))
+    });
+}
+
+fn pc_candidate_rank(dir: &Path, path: &Path) -> u64 {
+    let stem = normalize_name(
+        path.file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default(),
+    );
+    let folder = dir
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(normalize_name)
+        .unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let mut score: u64 = if !stem.is_empty() && !folder.is_empty() {
+        if stem == folder {
+            100
+        } else if stem.starts_with(&folder) || folder.starts_with(&stem) {
+            60
+        } else if common_prefix_len(&stem, &folder) >= 4 {
+            20
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    if matches!(
+        pc_exe_risk(name, 0),
+        PcExeRisk::Blocking | PcExeRisk::Suspicious
+    ) {
+        score = score.saturating_sub(80);
+    }
+    // A main game binary is usually much larger than helper tools. Keep this
+    // below the name match so `Game.exe` still wins over a huge launcher.
+    let size = fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    score + (size / (8 * 1024 * 1024)).min(20) as u64
+}
+
+fn common_prefix_len(a: &str, b: &str) -> usize {
+    a.chars()
+        .zip(b.chars())
+        .take_while(|(left, right)| left == right)
+        .count()
+}
+
+fn normalize_name(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// `Prison Architect64.exe` should be shown as `Prison Architect`, not
+/// `Prison Architect64`.
+fn pc_launch_title(dir: &Path, stem: &str) -> String {
+    let stem_key = normalize_name(stem);
+    let folder_key = dir
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(normalize_name)
+        .unwrap_or_default();
+    if !stem_key.is_empty() && !folder_key.is_empty() {
+        if let Some(suffix) = stem_key.strip_prefix(&folder_key) {
+            if matches!(suffix, "" | "32" | "64" | "x86" | "x64" | "win32" | "win64") {
+                return title_from_path(dir);
+            }
+        }
+    }
+    games::prettify_title(stem)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PcExeRisk {
+    None,
+    Suspicious,
+    Blocking,
+}
+
+/// Red flags for an executable name. Blocking files are never auto-selected;
+/// suspicious files are only used when a folder has no better candidate.
+fn pc_exe_risk(name: &str, size: u64) -> PcExeRisk {
+    let name = name.to_ascii_lowercase();
+    if name.contains("setup")
+        || name.contains("unins")
+        || name.contains("crashpad")
+        || name.contains("crashhandler")
+        || name.contains("crashreport")
+        || name.contains("crashsender")
+        || name.contains("quicksfv")
+        || name.contains("redist")
+        || name.starts_with("dxsetup")
+        || name.starts_with("dxwebsetup")
+        || name.starts_with("oalinst")
+        || name.starts_with("dotnetfx")
+        || name == "install.exe"
+        || name == "installer.exe"
+    {
+        return PcExeRisk::Blocking;
+    }
+    if name.contains("crash")
+        || name.contains("launcher")
+        || name.contains("helper")
+        || name.contains("service")
+        || name.contains("reporter")
+        || name.contains("updat")
+        || name.contains("config")
+        || name.contains("settings")
+        || name.contains("server")
+        || name.contains("benchmark")
+        || name.contains("diagnostic")
+        || (size > 0 && size < 32 * 1024)
+    {
+        return PcExeRisk::Suspicious;
+    }
+    PcExeRisk::None
+}
+
+/// Human-readable red flags shown next to a PC game / in the game menu.
+fn pc_launch_flags(path: &Path) -> Vec<String> {
+    if !is_extension(path, "exe") {
+        return Vec::new();
+    }
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    let size = fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let mut flags = Vec::new();
+    match pc_exe_risk(name, size) {
+        PcExeRisk::Blocking => flags.push("служебный или установочный файл"),
+        PcExeRisk::Suspicious => flags.push("подозрительный exe"),
+        PcExeRisk::None => {}
+    }
+    if lower.contains("crash") {
+        flags.push("crash-обработчик");
+    }
+    if lower.contains("setup")
+        || lower.contains("unins")
+        || lower == "install.exe"
+        || lower == "installer.exe"
+    {
+        flags.push("установщик или деинсталлятор");
+    }
+    if lower.contains("launcher") {
+        flags.push("лаунчер");
+    }
+    if lower.contains("helper") || lower.contains("service") || lower.contains("reporter") {
+        flags.push("служебный процесс");
+    }
+    if lower.contains("updat") {
+        flags.push("обновлятор");
+    }
+    if lower.contains("config") || lower.contains("settings") {
+        flags.push("конфигуратор");
+    }
+    if lower.contains("server") {
+        flags.push("сервер");
+    }
+    if size > 0 && size < 32 * 1024 {
+        flags.push("очень маленький exe");
+    }
+    flags.sort_unstable();
+    flags.dedup();
+    flags.into_iter().map(str::to_string).collect()
+}
+
 /// A source download writes `.orbita-incomplete` into its destination until
 /// finalization succeeds. Zero-byte launchers are also treated as unfinished.
 fn is_incomplete_launch(root: &Path, launch: &Path) -> bool {
@@ -734,18 +927,9 @@ fn is_pc_candidate(path: &Path) -> bool {
 
 /// Installer/uninstaller helpers are not games. This catches FitGirl/GOG/Inno
 /// Setup payloads such as `setup.exe`, `setup-fitgirl-01.exe`, `unins000.exe`,
-/// `UnityCrashHandler64.exe` and `QuickSFV.EXE`.
+/// `UnityCrashHandler64.exe`, `crashpad_handler32.exe` and `QuickSFV.EXE`.
 pub(crate) fn is_installer_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.contains("setup")
-        || name.contains("unins")
-        || name.contains("crashhandler")
-        || name.contains("quicksfv")
-        || name.starts_with("dxsetup")
-        || name.starts_with("dxwebsetup")
-        || name.starts_with("vcredist")
-        || name.starts_with("oalinst")
-        || name == "install.exe"
+    matches!(pc_exe_risk(name, 0), PcExeRisk::Blocking)
 }
 
 /// Orbita used to create `start.sh` wrappers for the first executable it
@@ -1553,9 +1737,10 @@ fn wine_exe_score(path: &Path, root: &Path, title: &str) -> u64 {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let title = title.to_ascii_lowercase();
-    let mut score = fs::metadata(path)
-        .map(|metadata| metadata.len().min(50_000_000))
+    let size = fs::metadata(path)
+        .map(|metadata| metadata.len())
         .unwrap_or(0);
+    let mut score = size.min(50_000_000);
     if !stem.is_empty() {
         if title == stem || title.contains(&stem) || stem.contains(&title) {
             score += 200_000_000;
@@ -1563,6 +1748,13 @@ fn wine_exe_score(path: &Path, root: &Path, title: &str) -> u64 {
         if root.to_string_lossy().to_ascii_lowercase().contains(&stem) {
             score += 100_000_000;
         }
+    }
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    if matches!(pc_exe_risk(name, size), PcExeRisk::Suspicious) {
+        score = score.saturating_sub(300_000_000);
     }
     score
 }
@@ -1714,7 +1906,7 @@ fn normalize_launch_path(platform: Platform, raw: &Path) -> Result<PathBuf> {
                         }
                     }
                 }
-                candidates.sort_by_key(|path| pc_priority(path));
+                sort_pc_candidates(raw, &mut candidates);
                 candidates
                     .into_iter()
                     .next()
@@ -1791,6 +1983,11 @@ fn build_manual_game(mut entry: ManualEntry) -> GameInfo {
         ),
     };
     let incomplete = !launch.exists();
+    let launch_flags = if entry.platform == Platform::Pc {
+        pc_launch_flags(&launch)
+    } else {
+        Vec::new()
+    };
     GameInfo {
         id: id_for(&launch),
         title: entry.title,
@@ -1811,6 +2008,7 @@ fn build_manual_game(mut entry: ManualEntry) -> GameInfo {
         battery,
         installer: false,
         incomplete,
+        launch_flags,
         proton_prefix: entry.proton_prefix.clone(),
     }
 }
@@ -1871,6 +2069,46 @@ mod tests {
     }
 
     #[test]
+    fn pc_launch_prefers_the_game_over_crashpad() {
+        let root = std::env::temp_dir().join(format!("orbita-pc-crashpad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("Prison Architect");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("crashpad_handler32.exe"), vec![0u8; 1000]).unwrap();
+        fs::write(dir.join("crashpad_handler64.exe"), vec![0u8; 2000]).unwrap();
+        fs::write(dir.join("unins000.exe"), vec![0u8; 10]).unwrap();
+        fs::write(dir.join("Prison Architect64.exe"), vec![0u8; 64 * 1024]).unwrap();
+        let launch = pc_launch_path(&dir).unwrap();
+        assert_eq!(launch.file_name().unwrap(), "Prison Architect64.exe");
+
+        let mut entries = HashMap::new();
+        insert_pc(&dir, &launch, &mut entries);
+        let game = entries.values().next().unwrap();
+        assert_eq!(game.title, "Prison Architect");
+        assert!(game.launch_flags.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn suspicious_exe_is_chosen_only_as_a_fallback_and_flagged() {
+        let dir = std::env::temp_dir().join(format!("orbita-pc-helper-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let helper = dir.join("Crashpad Handler32.exe");
+        fs::write(&helper, vec![0u8; 100]).unwrap();
+        assert!(!is_pc_candidate(&helper));
+
+        let updater = dir.join("GameUpdater.exe");
+        fs::write(&updater, vec![0u8; 100]).unwrap();
+        let launch = pc_launch_path(&dir).unwrap();
+        assert_eq!(launch.file_name().unwrap(), "GameUpdater.exe");
+        let flags = pc_launch_flags(&launch);
+        assert!(flags.iter().any(|flag| flag.contains("обновлятор")));
+        assert!(flags.iter().any(|flag| flag.contains("маленький")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn installer_files_are_not_games() {
         let dir = std::env::temp_dir().join(format!("orbita-installer-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1917,6 +2155,7 @@ mod tests {
         fs::write(dir.join("setup.exe"), vec![0u8; 10]).unwrap();
         fs::write(dir.join("unins000.exe"), vec![0u8; 10]).unwrap();
         fs::write(dir.join("UnityCrashHandler64.exe"), vec![0u8; 10]).unwrap();
+        fs::write(dir.join("crashpad_handler32.exe"), vec![0u8; 1000]).unwrap();
         fs::write(dir.join("6days.exe"), vec![0u8; 100]).unwrap();
         let launch = find_wine_game_exe(&dir, None, "6days", None).unwrap();
         assert_eq!(launch.file_name().unwrap(), "6days.exe");

@@ -448,6 +448,12 @@ button:focus-visible {
   text-transform: lowercase;
 }
 
+.platform-warning.exe-warning {
+  border-color: rgba(255, 120, 120, 0.42);
+  background: rgba(200, 40, 40, 0.14);
+  color: #ffb4b4;
+}
+
 /* Carousel ---------------------------------------------------------- */
 
 .carousel {
@@ -539,6 +545,25 @@ button:focus-visible {
   border-radius: 999px;
   background: rgba(28, 16, 8, 0.74);
   color: rgba(255, 205, 150, 0.95);
+  font-size: 8px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  line-height: 1;
+  backdrop-filter: blur(12px);
+}
+
+.card-exe-warning {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: inline-flex;
+  height: 18px;
+  align-items: center;
+  padding: 0 7px;
+  border: 1px solid rgba(255, 120, 120, 0.44);
+  border-radius: 999px;
+  background: rgba(40, 8, 8, 0.76);
+  color: #ffb4b4;
   font-size: 8px;
   font-weight: 650;
   letter-spacing: 0.05em;

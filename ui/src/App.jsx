@@ -532,6 +532,14 @@ function Carousel({ items, selected, onSelect, onActivate, catalog = false }) {
               >
                 {platformLabel(item.platform)}
               </span>
+              {item.launch_flags?.length ? (
+                <span
+                  className="card-exe-warning"
+                  title={item.launch_flags.join(" · ")}
+                >
+                  exe !
+                </span>
+              ) : null}
               {item.installer ? (
                 <span className="card-installer">Репак</span>
               ) : null}
@@ -2636,6 +2644,14 @@ export default function App() {
                     </span>
                     {activeItem.unverified ? (
                       <span className="platform-warning">unverified</span>
+                    ) : null}
+                    {activeItem.launch_flags?.length ? (
+                      <span
+                        className="platform-warning exe-warning"
+                        title={activeItem.launch_flags.join(" · ")}
+                      >
+                        exe: {activeItem.launch_flags[0]}
+                      </span>
                     ) : null}
                   </div>
                   <h1>{displayTitle(activeItem.title)}</h1>

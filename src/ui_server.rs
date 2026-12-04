@@ -1476,6 +1476,7 @@ fn game_json(game: &library::GameInfo) -> Value {
         "runner": game.runner,
         "installer": game.installer,
         "incomplete": game.incomplete,
+        "launch_flags": game.launch_flags,
         "proton_prefix": game.proton_prefix,
         "size_kb": game.size_kb,
         "size": games::human_kb(game.size_kb),
@@ -3100,6 +3101,7 @@ mod catalog_search_tests {
             battery: false,
             installer: false,
             incomplete: false,
+            launch_flags: Vec::new(),
             proton_prefix: None,
         }
     }
@@ -3503,6 +3505,7 @@ mod download_finalize_tests {
             battery: false,
             installer: false,
             incomplete: false,
+            launch_flags: Vec::new(),
             proton_prefix: None,
         }];
         let runtime = sources::SourcesRuntime {

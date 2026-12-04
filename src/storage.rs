@@ -663,15 +663,7 @@ fn is_pc_launch_file(path: &Path) -> bool {
 }
 
 fn is_installer_name(name: &str) -> bool {
-    name.contains("setup")
-        || name.contains("unins")
-        || name.contains("crashhandler")
-        || name.contains("quicksfv")
-        || name.starts_with("dxsetup")
-        || name.starts_with("dxwebsetup")
-        || name.starts_with("vcredist")
-        || name.starts_with("oalinst")
-        || name == "install.exe"
+    library::is_installer_name(name)
 }
 
 fn title_from_path(path: &Path) -> String {

@@ -146,6 +146,11 @@ zipapp from Open-Wine-Components).
 If `/proc/sys/vm/max_map_count` is below `1048576`, launching an installer
 shows a warning that heavy repacks may fail while unpacking.
 
+When scanning `games/pc` Orbita picks the main `.exe`: service files
+(`crashpad_handler*.exe`, `setup*.exe`, `unins*.exe`, redistributables) are
+skipped, and suspicious ones (`*launcher*`, `*updater*`, `*server*`, tiny
+files) get a red `exe !` badge.
+
 While an external game is running, Orbita pauses gamepad polling and hotkeys so
 input is not duplicated; controls resume automatically when the game exits.
 

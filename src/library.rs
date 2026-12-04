@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
@@ -902,7 +903,7 @@ fn is_pc_candidate(path: &Path) -> bool {
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if is_installer_name(&name) || is_installer_script(path) {
+    if is_installer_name(&name) || is_installer_script(path) || is_self_extracting_exe(path) {
         return false;
     }
     let extension = path
@@ -923,6 +924,35 @@ fn is_pc_candidate(path: &Path) -> bool {
         return is_executable(path);
     }
     false
+}
+
+/// WinRAR/7-Zip self-extracting archives end up in `games/pc` with a `.exe`
+/// name. They are installers, not games: running them under Proton either
+/// extracts files or fails with 255. Detect them by the archive signature in
+/// the SFX stub.
+pub(crate) fn is_self_extracting_exe(path: &Path) -> bool {
+    if !is_extension(path, "exe") {
+        return false;
+    }
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if metadata.len() < 8 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = vec![0u8; 1024 * 1024];
+    let Ok(read) = file.read(&mut header) else {
+        return false;
+    };
+    let header = &header[..read];
+    header.windows(6).any(|window| window == b"Rar!\x1a\x07")
+        || header
+            .windows(6)
+            .any(|window| window == b"7z\xbc\xaf\x27\x1c")
+        || header.windows(10).any(|window| window == b"WinRAR SFX")
 }
 
 /// Installer/uninstaller helpers are not games. This catches FitGirl/GOG/Inno
@@ -957,16 +987,34 @@ pub(crate) fn is_installer_script(path: &Path) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
-    let text = text.to_ascii_lowercase();
-    if !text.contains("exec ") {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("exec ") {
         return false;
     }
-    text.contains("setup.exe")
-        || text.contains("setup-fitgirl")
-        || text.contains("unins")
-        || text.contains("dxwebsetup")
-        || text.contains("vcredist")
-        || text.contains("quicksfv")
+    for target in script_exe_targets(path, &text) {
+        if !target.is_file() || is_self_extracting_exe(&target) {
+            return true;
+        }
+    }
+    lower.contains("setup.exe")
+        || lower.contains("setup-fitgirl")
+        || lower.contains("unins")
+        || lower.contains("dxwebsetup")
+        || lower.contains("vcredist")
+        || lower.contains("quicksfv")
+}
+
+fn script_exe_targets(script: &Path, text: &str) -> Vec<PathBuf> {
+    let base = script.parent().unwrap_or_else(|| Path::new("."));
+    text.split(|ch: char| ch.is_whitespace() || matches!(ch, '\'' | '"' | ';' | '(' | ')'))
+        .filter_map(|token| {
+            let token = token.trim_start_matches("./");
+            token
+                .to_ascii_lowercase()
+                .ends_with(".exe")
+                .then(|| base.join(token))
+        })
+        .collect()
 }
 
 #[cfg(unix)]
@@ -2106,6 +2154,42 @@ mod tests {
         assert!(flags.iter().any(|flag| flag.contains("обновлятор")));
         assert!(flags.iter().any(|flag| flag.contains("маленький")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_extracting_exe_is_not_a_game() {
+        use std::io::Write as _;
+
+        let root = std::env::temp_dir().join(format!("orbita-pc-sfx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("60 Seconds _60 Секунд_");
+        fs::create_dir_all(&dir).unwrap();
+
+        let sfx = dir.join("60_Seconds_v1.406.exe");
+        let mut file = fs::File::create(&sfx).unwrap();
+        file.write_all(b"MZ").unwrap();
+        file.write_all(b"Rar!\x1a\x07").unwrap();
+        file.set_len(9 * 1024 * 1024).unwrap();
+        fs::write(
+            dir.join("start.sh"),
+            "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\nexec './60_Seconds_v1.406.exe' \"$@\"\n",
+        )
+        .unwrap();
+
+        let nested = dir.join("60_Seconds_v1.406");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("60Seconds.exe"), vec![0u8; 64 * 1024]).unwrap();
+
+        assert!(is_self_extracting_exe(&sfx));
+        assert!(!is_pc_candidate(&sfx));
+        assert!(is_installer_script(&dir.join("start.sh")));
+        assert!(pc_launch_path(&dir).is_none());
+
+        let mut entries = HashMap::new();
+        walk_pc(&root, 0, true, &mut entries);
+        let game = entries.values().next().unwrap();
+        assert!(game.path.ends_with("60_Seconds_v1.406/60Seconds.exe"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

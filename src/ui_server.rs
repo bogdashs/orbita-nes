@@ -1058,16 +1058,27 @@ fn mark_incomplete_from_sources(
         let Some(_expected) = expected_for_title(&expected, &game.title) else {
             continue;
         };
-        if game.root.join(".orbita-incomplete").exists() {
-            game.incomplete = true;
-            continue;
-        }
-        let complete = game.root.join(".orbita-torrent-complete").exists()
-            || game.root.join(".orbita-source-complete").exists();
-        if !complete {
+        if download_marker_state(&game.root) != Some(true) {
             game.incomplete = true;
         }
     }
+}
+
+/// A game extracted from a download lives one or two levels below the folder
+/// where Orbita writes `.orbita-torrent-complete` / `.orbita-source-complete`.
+/// Walk up a few ancestors so nested games are not marked incomplete.
+fn download_marker_state(root: &Path) -> Option<bool> {
+    for dir in root.ancestors().take(4) {
+        if dir.join(".orbita-incomplete").exists() {
+            return Some(false);
+        }
+        if dir.join(".orbita-torrent-complete").exists()
+            || dir.join(".orbita-source-complete").exists()
+        {
+            return Some(true);
+        }
+    }
+    None
 }
 
 fn catalog_games_payload(state: &AppState, url: &str) -> Value {
@@ -2197,6 +2208,7 @@ enum ArchiveKind {
     Zip,
     SevenZip,
     Rar,
+    SelfExtracting,
     Tar(&'static [&'static str]),
 }
 
@@ -2212,6 +2224,8 @@ fn archive_kind(path: &Path) -> Option<ArchiveKind> {
         Some(ArchiveKind::SevenZip)
     } else if name.ends_with(".rar") {
         Some(ArchiveKind::Rar)
+    } else if name.ends_with(".exe") && library::is_self_extracting_exe(path) {
+        Some(ArchiveKind::SelfExtracting)
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         Some(ArchiveKind::Tar(&["-xzf"]))
     } else if name.ends_with(".tar.xz") || name.ends_with(".txz") {
@@ -2249,6 +2263,7 @@ fn extract_one_archive(destination: &Path) -> Result<bool> {
             ArchiveKind::Zip => run_extract("unzip", &["-q", "-o"], &archive, destination),
             ArchiveKind::SevenZip => run_7z(&archive, destination),
             ArchiveKind::Rar => run_unrar(&archive, destination),
+            ArchiveKind::SelfExtracting => run_sfx(&archive, destination),
             ArchiveKind::Tar(flags) => run_tar(flags, &archive, destination),
         };
         match result {
@@ -2351,6 +2366,46 @@ fn run_unrar(archive: &Path, destination: &Path) -> Result<()> {
     run_extract_command(command, "unrar")
 }
 
+/// WinRAR/7-Zip SFX files are archives with a PE stub. bsdtar (libarchive)
+/// reads both formats and is available on most Linux systems; unrar and 7z
+/// are kept as fallbacks.
+fn run_sfx(archive: &Path, destination: &Path) -> Result<()> {
+    let mut errors = Vec::new();
+
+    let mut bsdtar = Command::new("bsdtar");
+    bsdtar.arg("-xf").arg(archive).arg("-C").arg(destination);
+    match run_extract_command(bsdtar, "bsdtar") {
+        Ok(()) => return Ok(()),
+        Err(error) => errors.push(format!("{error:#}")),
+    }
+
+    let mut unrar = Command::new("unrar");
+    unrar.arg("x").arg("-o+").arg(archive).arg(destination);
+    match run_extract_command(unrar, "unrar") {
+        Ok(()) => return Ok(()),
+        Err(error) => errors.push(format!("{error:#}")),
+    }
+
+    for tool in ["7z", "7za"] {
+        let mut command = Command::new(tool);
+        command
+            .arg("x")
+            .arg("-y")
+            .arg(format!("-o{}", destination.display()))
+            .arg(archive);
+        match run_extract_command(command, tool) {
+            Ok(()) => return Ok(()),
+            Err(error) => errors.push(format!("{error:#}")),
+        }
+    }
+
+    bail!(
+        "не удалось распаковать SFX {}: {}",
+        archive.display(),
+        errors.join("; ")
+    )
+}
+
 fn run_extract_command(mut command: Command, name: &str) -> Result<()> {
     let output = command
         .output()
@@ -2371,6 +2426,17 @@ fn ensure_pc_launcher(destination: &Path) -> Result<PathBuf> {
     let binary =
         find_pc_binary(destination).context("в архиве не найден исполняемый файл для PC")?;
     let _ = make_executable(&binary);
+    // Windows executables are passed straight to the Proton/umu runner. A
+    // generated start.sh would hide the real .exe from the library scanner and
+    // the runner would try to execute the shell script as a Windows binary.
+    if binary
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false)
+    {
+        return Ok(binary);
+    }
     let relative = binary.strip_prefix(destination).unwrap_or(&binary);
     let parent = relative.parent().unwrap_or(Path::new(""));
     let name = relative
@@ -2415,6 +2481,7 @@ fn find_pc_binary(root: &Path) -> Option<PathBuf> {
                 || name.contains("crash")
                 || library::is_installer_name(&name)
                 || library::is_installer_script(path)
+                || library::is_self_extracting_exe(path)
             {
                 return false;
             }
@@ -3524,6 +3591,19 @@ mod download_finalize_tests {
         };
         mark_incomplete_from_sources(&mut games, &runtime);
         assert!(games[0].incomplete);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_game_inherits_parent_download_markers() {
+        let dir = temp_dir("nested-marker");
+        let nested = dir.join("Game_v1");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("Game.exe"), b"x").unwrap();
+        std::fs::write(dir.join(".orbita-torrent-complete"), b"done").unwrap();
+        assert_eq!(download_marker_state(&nested), Some(true));
+        std::fs::write(dir.join(".orbita-incomplete"), b"").unwrap();
+        assert_eq!(download_marker_state(&nested), Some(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

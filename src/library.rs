@@ -1168,6 +1168,7 @@ fn import_wine_games() {
             &mut changed,
         );
     }
+    import_install_results(&mut manual, &mut seen_paths, &library_roots, &mut changed);
     if changed {
         if let Err(error) = save_manual(&manual) {
             eprintln!("library: cannot save imported Wine games: {error:#}");
@@ -1258,6 +1259,80 @@ fn import_prefix_folder_games(
             seen_paths.insert(canonical_key);
             *changed = true;
         }
+    }
+}
+
+fn install_results_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(|| PathBuf::from(".cache"));
+    base.join("orbita").join("install-results")
+}
+
+/// Temporary installer prefixes are deleted after setup. If the game was
+/// installed to a Z: path, the launcher leaves its executable in a small result
+/// file so it can still be imported into the library.
+fn import_install_results(
+    manual: &mut ManualConfig,
+    seen_paths: &mut HashSet<String>,
+    library_roots: &[PathBuf],
+    changed: &mut bool,
+) {
+    let dir = install_results_dir();
+    let Ok(read) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let result_path = entry.path();
+        if result_path.extension().and_then(|value| value.to_str()) != Some("txt") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&result_path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let raw = line.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let launch = PathBuf::from(raw);
+            if !launch.is_file() {
+                continue;
+            }
+            let canonical_launch = launch.canonicalize().unwrap_or_else(|_| launch.clone());
+            let canonical_key = canonical_launch.to_string_lossy().to_string();
+            if manual
+                .ignored_wine
+                .iter()
+                .any(|ignored| ignored == &canonical_key)
+                || seen_paths.contains(&canonical_key)
+            {
+                continue;
+            }
+            if library_roots.iter().any(|root| {
+                let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+                canonical_launch.starts_with(canonical_root)
+            }) {
+                continue;
+            }
+            let title = launch
+                .parent()
+                .map(title_from_path)
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "Installed game".to_string());
+            manual.games.push(ManualEntry {
+                title,
+                platform: Platform::Pc,
+                path: launch.to_string_lossy().to_string(),
+                cover: None,
+                runner: None,
+                proton_prefix: None,
+            });
+            seen_paths.insert(canonical_key);
+            *changed = true;
+        }
+        let _ = fs::remove_file(&result_path);
     }
 }
 

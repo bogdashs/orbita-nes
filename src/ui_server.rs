@@ -2737,6 +2737,12 @@ fn launch_game(
     let fullscreen = *state.fullscreen.lock().unwrap();
     let mute = *state.mute.lock().unwrap();
     let mut command = runners::build_command(&runner, &game, state.scale, fullscreen, mute)?;
+    if game.installer {
+        let games_dir = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("games/pc");
+        command.env("ORBITA_GAMES_DIR", games_dir);
+    }
     {
         let mut running = state.running.lock().unwrap();
         if running.is_some() {

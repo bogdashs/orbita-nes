@@ -305,6 +305,7 @@ pub fn build_command(
     if let Some(prefix) = game.proton_prefix.as_deref() {
         command.env("ORBITA_PROTON_PREFIX", prefix);
     }
+    command.env("ORBITA_GAME_ID", &game.id);
     if game.installer {
         command.env("ORBITA_INSTALLER", "1");
     } else {

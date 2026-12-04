@@ -121,8 +121,12 @@ Runners / Platforms. See [`runners.example.json`](runners.example.json).
 
 For Windows repacks Orbita uses GE-Proton and `umu-launcher`
 (`scripts/orbita-pc-runner.sh`, installed as
-`~/.local/share/orbita/orbita-pc.sh`). The installer runs in a safe
-compatibility profile **in the same prefix** as the future game:
+`~/.local/share/orbita/orbita-pc.sh`). The installer runs in a **disposable
+prefix** at `~/.cache/orbita/tmp_prefix_<game_id>` and cannot damage the game
+environment. After installation the runner force-stops wineserver, moves the
+installed folder from `drive_c` into `games/pc` (paths on `Z:` stay in place)
+and removes the temporary prefix. The game then starts in a fresh clean main
+prefix.
 
 - `PROTON_NO_ESYNC=1` and `PROTON_NO_FSYNC=1`, so XTool/ISDone and other
   multithreaded unpackers do not corrupt files;
@@ -130,8 +134,9 @@ compatibility profile **in the same prefix** as the future game:
   on GDI instead of DXVK;
 - `GAMEID=0`, `PROTON_LOG=0` for umu-run;
 - after the installer exits the runner waits for the whole prefix
-  (`wineserver -w`), then Orbita scans `drive_c/Games`, `Program Files` and
-  uninstall registry entries.
+  (`wineserver -w`), runs `wineserver -k`, moves the game and deletes the
+  temporary prefix; Orbita scans `games/pc`, and for `Z:` installs uses the
+  saved install-result paths.
 
 The installed game then launches in the normal game profile with DXVK/VKD3D
 and esync/fsync. If `umu-run` is absent, the runner falls back to plain

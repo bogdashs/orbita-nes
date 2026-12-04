@@ -139,13 +139,27 @@ pub fn runtime_from_config(config: SourcesConfig) -> SourcesRuntime {
     SourcesRuntime { config, games }
 }
 
-pub fn add_source(url: &str) -> Result<SourcesConfig> {
-    let url = validate_url(url)?;
+pub fn add_source(input: &str) -> Result<SourcesConfig> {
+    let input = input.trim().trim_start_matches('\u{feff}');
+    if input.starts_with('{') || input.starts_with('[') {
+        let raw = input.as_bytes().to_vec();
+        let manifest = parse_manifest(&raw)?;
+        let hash = manifest_hash(&raw);
+        return add_fetched_source(
+            format!("inline://{hash}"),
+            FetchedManifest { raw, manifest },
+        );
+    }
+    let url = validate_url(input)?;
+    let fetched = fetch_manifest(&url)?;
+    add_fetched_source(url, fetched)
+}
+
+fn add_fetched_source(url: String, fetched: FetchedManifest) -> Result<SourcesConfig> {
     let mut config = load_config();
     if config.sources.iter().any(|source| source.url == url) {
         bail!("этот источник уже добавлен");
     }
-    let fetched = fetch_manifest(&url)?;
     let id = uuid_v4();
     write_cache(&id, &fetched.raw)?;
     let entry = SourceEntry {
@@ -169,7 +183,14 @@ pub fn refresh_source(id: &str) -> Result<SourcesConfig> {
         .position(|source| source.id == id)
         .context("источник не найден")?;
     let url = config.sources[index].url.clone();
-    let fetched = fetch_manifest(&url)?;
+    let fetched = if url.starts_with("inline://") {
+        let raw = fs::read(cache_path(id))
+            .with_context(|| "кэш JSON-источника не найден — добавь JSON заново")?;
+        let manifest = parse_manifest(&raw)?;
+        FetchedManifest { raw, manifest }
+    } else {
+        fetch_manifest(&url)?
+    };
     write_cache(id, &fetched.raw)?;
     let source = &mut config.sources[index];
     source.name = manifest_name(&url, &fetched.manifest);
@@ -363,10 +384,23 @@ fn manifest_name(url: &str, manifest: &HydraManifest) -> String {
     if !name.is_empty() {
         return name.to_string();
     }
+    if url.starts_with("inline://") {
+        return "Импортированный JSON".to_string();
+    }
     url::Url::parse(url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
         .unwrap_or_else(|| "Источник".to_string())
+}
+
+fn manifest_hash(raw: &[u8]) -> String {
+    let mut hasher = DefaultHasher::new();
+    raw.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+fn parse_manifest(raw: &[u8]) -> Result<HydraManifest> {
+    serde_json::from_slice(raw).context("невалидный JSON в формате Hydra Launcher")
 }
 
 fn validate_url(url: &str) -> Result<String> {
@@ -399,8 +433,7 @@ fn fetch_manifest(url: &str) -> Result<FetchedManifest> {
     if raw.len() > MAX_MANIFEST_BYTES {
         bail!("манифест источника слишком большой");
     }
-    let manifest = serde_json::from_slice::<HydraManifest>(&raw)
-        .context("источник вернул невалидный JSON в формате Hydra Launcher")?;
+    let manifest = parse_manifest(&raw)?;
     Ok(FetchedManifest { raw, manifest })
 }
 

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { RefreshIcon } from "./icons";
 
 function formatUpdated(value) {
@@ -42,6 +42,7 @@ export default function SourcesSettings({
   const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState(() => new Set());
   const [confirmRemove, setConfirmRemove] = useState(null);
+  const fileInput = useRef(null);
 
   const isBusy = (id) => busy.has(id);
 
@@ -59,7 +60,7 @@ export default function SourcesSettings({
     if (adding) return;
     const value = url.trim();
     if (!value) {
-      setError("Вставь ссылку на JSON-манифест источника.");
+      setError("Вставь ссылку или JSON-манифест источника.");
       return;
     }
     setAdding(true);
@@ -71,6 +72,19 @@ export default function SourcesSettings({
       setError(submitError.message);
     } finally {
       setAdding(false);
+    }
+  };
+
+  const loadFile = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setUrl(text);
+      setError("");
+    } catch {
+      setError("Не удалось прочитать JSON-файл.");
     }
   };
 
@@ -129,22 +143,43 @@ export default function SourcesSettings({
       </div>
 
       <form className="source-add-form" onSubmit={submit}>
-        <input
-          type="text"
-          inputMode="url"
+        <textarea
+          className="source-add-input"
+          rows={3}
           value={url}
           spellCheck="false"
           autoComplete="off"
-          placeholder="https://example.com/manifest.json"
-          aria-label="Ссылка на JSON-источник"
+          placeholder="https://example.com/manifest.json — или вставь сюда JSON-манифест"
+          aria-label="Ссылка или JSON-манифест источника"
           disabled={adding}
           onChange={(event) => setUrl(event.target.value)}
         />
-        <button type="submit" className="cta source-add-button" disabled={adding}>
-          {adding ? <span className="spinner" /> : null}
-          <span>{adding ? "Загружаем…" : "Добавить"}</span>
-        </button>
+        <div className="source-add-actions">
+          <button type="submit" className="cta source-add-button" disabled={adding}>
+            {adding ? <span className="spinner" /> : null}
+            <span>{adding ? "Загружаем…" : "Добавить"}</span>
+          </button>
+          <button
+            type="button"
+            className="source-file-button"
+            disabled={adding}
+            onClick={() => fileInput.current?.click()}
+          >
+            Из JSON-файла
+          </button>
+          <input
+            ref={fileInput}
+            className="source-file-input"
+            type="file"
+            accept=".json,application/json"
+            onChange={loadFile}
+          />
+        </div>
       </form>
+      <p className="source-add-hint">
+        Можно вставить ссылку, содержимое JSON-файла или выбрать файл с диска.
+        Для локального JSON сеть не нужна.
+      </p>
 
       {error ? (
         <p className="source-error" role="alert">
@@ -168,15 +203,21 @@ export default function SourcesSettings({
                       {source.games_count} игр
                     </span>
                   </div>
-                  <a
-                    className="source-url"
-                    href={source.url}
-                    title={source.url}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    {source.url}
-                  </a>
+                  {source.url.startsWith("inline://") ? (
+                    <span className="source-url source-inline">
+                      JSON-манифест · сохранён локально
+                    </span>
+                  ) : (
+                    <a
+                      className="source-url"
+                      href={source.url}
+                      title={source.url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {source.url}
+                    </a>
+                  )}
                   <div className="source-meta">
                     <span>{formatUpdated(source.last_updated)}</span>
                     <span>{source.enabled ? "включён" : "выключен"}</span>
@@ -215,7 +256,7 @@ export default function SourcesSettings({
         </div>
       ) : (
         <div className="source-empty">
-          Источников пока нет. Добавь ссылку на JSON-манифест выше.
+          Источников пока нет. Вставь URL или JSON-манифест выше.
         </div>
       )}
 

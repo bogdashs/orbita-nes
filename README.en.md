@@ -143,6 +143,10 @@ appear in the combined library and search immediately; titles that already exist
 locally are not duplicated. For a remote game, Download copies the first magnet
 URI to the clipboard.
 
+If the source host has a bot check, download the manifest manually and paste its
+contents into the source field, or use the "From JSON file" button. Local JSON
+needs no network access.
+
 ## Controls
 
 ### Library and catalog

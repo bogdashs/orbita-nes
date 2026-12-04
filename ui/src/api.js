@@ -35,10 +35,13 @@ export const api = {
       method: "POST",
       body: JSON.stringify(settings),
     }),
-  launch: (id) =>
+  launch: (game) =>
     request("/api/launch", {
       method: "POST",
-      body: JSON.stringify({ id }),
+      body: JSON.stringify({
+        id: game?.id,
+        file: game?.file,
+      }),
     }),
   download: (id) =>
     request("/api/store/download", {

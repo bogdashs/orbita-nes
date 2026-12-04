@@ -313,7 +313,10 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
         (Method::Post, "/api/launch") => {
             #[derive(Deserialize)]
             struct LaunchRequest {
-                id: String,
+                #[serde(default)]
+                id: Option<String>,
+                #[serde(default)]
+                file: Option<String>,
             }
             let values: LaunchRequest = match serde_json::from_str(&body) {
                 Ok(values) => values,
@@ -325,7 +328,7 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
                     )
                 }
             };
-            match launch_game(state, &values.id) {
+            match launch_game(state, values.id.as_deref(), values.file.as_deref()) {
                 Ok(title) => respond_json(
                     request,
                     StatusCode(200),
@@ -681,15 +684,34 @@ fn start_download(state: &Arc<AppState>, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn launch_game(state: &Arc<AppState>, id: &str) -> Result<String> {
-    let game = state
+fn find_game(state: &AppState, id: Option<&str>, file: Option<&str>) -> Option<games::GameInfo> {
+    state
         .games
         .lock()
         .unwrap()
         .iter()
-        .find(|game| game.id == id)
+        .find(|game| {
+            id.map(|id| game.id == id).unwrap_or(false)
+                || file
+                    .map(|file| {
+                        game.path
+                            .file_name()
+                            .and_then(|value| value.to_str())
+                            .map(|name| name == file)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+        })
         .cloned()
-        .context("game not found")?;
+}
+
+fn launch_game(state: &Arc<AppState>, id: Option<&str>, file: Option<&str>) -> Result<String> {
+    let mut game = find_game(state, id, file);
+    if game.is_none() {
+        rescan_games(state);
+        game = find_game(state, id, file);
+    }
+    let game = game.context("ROM не найден — обнови библиотеку или скачай игру заново")?;
     {
         if state.running.lock().unwrap().is_some() {
             bail!("игра уже запущена");

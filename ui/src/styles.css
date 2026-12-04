@@ -198,6 +198,7 @@ button:focus-visible {
   font-size: 17px;
   font-weight: 600;
   letter-spacing: 0.01em;
+  transform: translateY(2px);
 }
 
 .brand-mark {

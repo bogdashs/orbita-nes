@@ -1003,7 +1003,7 @@ export default function App() {
       }
       setBusy(true);
       try {
-        const result = await api.launch(game.id);
+        const result = await api.launch(game);
         setRunning(result.title || game.title);
         prevRunning.current = true;
         showToast(`Запускаем ${displayTitle(game.title)}`);
@@ -1047,13 +1047,29 @@ export default function App() {
       return;
     }
     if (tab === "catalog" && selectedItem) {
-      if (selectedItem.status === "installed" && selectedItem.game_id) {
-        launch({ id: selectedItem.game_id, title: selectedItem.title });
+      if (selectedItem.status === "installed") {
+        if (selectedItem.game_id || selectedItem.file) {
+          launch({
+            id: selectedItem.game_id,
+            file: selectedItem.file,
+            title: selectedItem.title,
+          });
+        } else {
+          showToast("ROM не найден — скачай игру заново");
+        }
       } else if (selectedItem.status !== "downloading") {
         download(selectedItem);
       }
     }
-  }, [menuOpen, tab, selectedGame, selectedItem, launch, download]);
+  }, [
+    menuOpen,
+    tab,
+    selectedGame,
+    selectedItem,
+    launch,
+    download,
+    showToast,
+  ]);
 
   const quit = useCallback(() => {
     api.quit();
@@ -1230,9 +1246,17 @@ export default function App() {
         label: running ? "Игра запущена" : "Играть",
         disabled: !!running,
         icon: <PlayIcon />,
-        action: () =>
-          selectedItem.game_id &&
-          launch({ id: selectedItem.game_id, title: selectedItem.title }),
+        action: () => {
+          if (selectedItem.game_id || selectedItem.file) {
+            launch({
+              id: selectedItem.game_id,
+              file: selectedItem.file,
+              title: selectedItem.title,
+            });
+          } else {
+            showToast("ROM не найден — скачай игру заново");
+          }
+        },
       };
     }
     return {

@@ -27,7 +27,7 @@ async function request(path, options = {}) {
 export const api = {
   games: (offset = 0, limit = 60, platform = "all") =>
     request(
-      `/api/catalog/games?offset=${offset}&limit=${limit}${
+      `/api/games?offset=${offset}&limit=${limit}${
         platform && platform !== "all" ? `&platform=${platform}` : ""
       }`,
     ),

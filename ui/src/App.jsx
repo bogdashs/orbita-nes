@@ -1862,44 +1862,44 @@ export default function App() {
     async (url) => {
       const result = await api.addSource(url);
       applySourcesResult(result);
-      await Promise.all([loadGames(platformFilter), loadCatalog()]);
+      await loadCatalog();
       showToast("Источник добавлен");
       return result;
     },
-    [applySourcesResult, loadGames, loadCatalog, platformFilter, showToast],
+    [applySourcesResult, loadCatalog, showToast],
   );
 
   const toggleSource = useCallback(
     async (id, enabled) => {
       const result = await api.toggleSource(id, enabled);
       applySourcesResult(result);
-      await Promise.all([loadGames(platformFilter), loadCatalog()]);
+      await loadCatalog();
       showToast(enabled ? "Источник включён" : "Источник выключен");
       return result;
     },
-    [applySourcesResult, loadGames, loadCatalog, platformFilter, showToast],
+    [applySourcesResult, loadCatalog, showToast],
   );
 
   const refreshSource = useCallback(
     async (id) => {
       const result = await api.refreshSource(id);
       applySourcesResult(result);
-      await Promise.all([loadGames(platformFilter), loadCatalog()]);
+      await loadCatalog();
       showToast("Источник обновлён");
       return result;
     },
-    [applySourcesResult, loadGames, loadCatalog, platformFilter, showToast],
+    [applySourcesResult, loadCatalog, showToast],
   );
 
   const removeSource = useCallback(
     async (id) => {
       const result = await api.removeSource(id);
       applySourcesResult(result);
-      await Promise.all([loadGames(platformFilter), loadCatalog()]);
+      await loadCatalog();
       showToast("Источник удалён");
       return result;
     },
-    [applySourcesResult, loadGames, loadCatalog, platformFilter, showToast],
+    [applySourcesResult, loadCatalog, showToast],
   );
 
   const addManualGame = useCallback(

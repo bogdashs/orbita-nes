@@ -30,6 +30,51 @@ function initialOf(title) {
   return (title || "?").trim().charAt(0).toUpperCase();
 }
 
+const PROTECTED_NUMERIC_TITLES = [
+  "1941",
+  "1942",
+  "1943",
+  "1944",
+  "19xx",
+  "720",
+  "2010",
+  "2020",
+  "8 eyes",
+  "3-d worldrunner",
+  "3 d worldrunner",
+  "3 d world runner",
+  "4 nin uchi mahjong",
+  "6 in 1",
+  "10-yard fight",
+  "10 yard fight",
+  "100 world story",
+];
+
+function isProtectedNumericTitle(value) {
+  const lower = value.toLocaleLowerCase("ru");
+  return PROTECTED_NUMERIC_TITLES.some(
+    (title) =>
+      lower === title ||
+      lower.startsWith(`${title} `) ||
+      lower.startsWith(`${title}:`) ||
+      lower.startsWith(`${title} -`),
+  );
+}
+
+function displayTitle(title) {
+  const value = String(title ?? "").trim().replace(/\s+/g, " ");
+  if (!value || isProtectedNumericTitle(value)) return value;
+  const match = value.match(/^\d{1,4}[_\-\s]+(?=\p{L})(.+)$/u);
+  if (!match) return value;
+  const rest = match[1]
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\b([a-zа-яё])\b/gu, (letter) => letter.toUpperCase());
+  if (rest.length < 3 || !/\p{L}{2}/u.test(rest)) return value;
+  return rest;
+}
+
 function normalizeSearch(value) {
   return String(value ?? "").toLocaleLowerCase("ru");
 }
@@ -279,7 +324,7 @@ function Carousel({ items, selected, onSelect, onActivate, catalog = false }) {
               className={`card ${active ? "is-active" : ""} ${
                 hovered === index ? "is-hovered" : ""
               }`}
-              aria-label={item.title}
+              aria-label={displayTitle(item.title)}
               aria-current={active ? "true" : undefined}
               tabIndex={active ? 0 : -1}
               onMouseEnter={() => setHovered(index)}
@@ -292,7 +337,7 @@ function Carousel({ items, selected, onSelect, onActivate, catalog = false }) {
                 }
               }}
             >
-              <Art url={item.cover} title={item.title} />
+              <Art url={item.cover} title={displayTitle(item.title)} />
               {catalog ? (
                 <span className={`card-status ${status}`}>
                   {status === "installed" ? <CheckIcon /> : null}
@@ -346,7 +391,7 @@ function Menu({ tab, item, game, onClose, onRefresh, onCatalog, onQuit }) {
         ) : null}
         {tab === "games" && game ? (
           <div className="menu-note">
-            <p>{game.file}</p>
+            <p>{displayTitle(game.title)}</p>
             <span>
               {game.mapper} · {game.size} · PRG {game.prg_kb}K
               {game.chr_kb === 0 ? " · CHR RAM" : ` · CHR ${game.chr_kb}K`}
@@ -446,7 +491,7 @@ function SearchOverlay({
               const item = result.item;
               const meta = catalog
                 ? [item.author, item.genre, item.size].filter(Boolean).join(" · ")
-                : [item.file, item.mapper, item.size].filter(Boolean).join(" · ");
+                : [item.mapper, item.size].filter(Boolean).join(" · ");
               return (
                 <button
                   key={`${catalog ? "catalog" : "game"}-${
@@ -460,7 +505,7 @@ function SearchOverlay({
                   onClick={() => onSelect(rowIndex)}
                 >
                   <span className="search-row-title">
-                    {item.title || item.file || "Без названия"}
+                    {displayTitle(item.title) || "Без названия"}
                   </span>
                   <span className="search-row-meta">{meta}</span>
                 </button>
@@ -593,7 +638,7 @@ export default function App() {
   const activeItem = tab === "catalog" ? selectedItem : selectedGame;
   const ambientUrl =
     tab === "catalog" ? selectedItem?.cover : selectedGame?.cover;
-  const ambientTitle = activeItem?.title || "Orbita";
+  const ambientTitle = displayTitle(activeItem?.title) || "Orbita";
   const searchScope = tab === "catalog" ? "catalog" : "games";
 
   const searchResults = useMemo(() => {
@@ -780,7 +825,7 @@ export default function App() {
       document.title = "Настройки — Orbita";
     } else {
       document.title = activeItem?.title
-        ? `${activeItem.title} — Orbita`
+        ? `${displayTitle(activeItem.title)} — Orbita`
         : "Orbita";
     }
   }, [tab, activeItem?.title]);
@@ -960,7 +1005,7 @@ export default function App() {
         const result = await api.launch(game.id);
         setRunning(result.title || game.title);
         prevRunning.current = true;
-        showToast(`Запускаем ${game.title}`);
+        showToast(`Запускаем ${displayTitle(game.title)}`);
       } catch (error) {
         showToast(error.message);
       } finally {
@@ -1236,7 +1281,7 @@ export default function App() {
           <section className="hero" key={`${tab}-${activeItem?.id || "empty"}`}>
             {activeItem ? (
               <>
-                <h1>{activeItem.title}</h1>
+                <h1>{displayTitle(activeItem.title)}</h1>
                 <p className="meta">
                   {tab === "games"
                     ? `Nintendo NES / Dendy · ${activeItem.mapper} · ${activeItem.size}`

@@ -1,0 +1,19 @@
+/target/
+/ui/node_modules/
+/ui/dist/assets/
+/screenshots/
+
+# ROMs, saves and test images never belong in the public repository.
+/roms/**/*.nes
+/roms/**/*.zip
+/roms/**/*.7z
+/roms/**/*.sav
+/roms/**/*.state
+*.sav
+*.state
+*.nes
+!roms/README.md
+!roms/tests/README.md
+
+.DS_Store
+*.swp

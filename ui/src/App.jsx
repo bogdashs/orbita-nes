@@ -1,0 +1,920 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, coverFor } from "./api";
+import {
+  CheckIcon,
+  DownloadIcon,
+  EllipsisIcon,
+  GamepadIcon,
+  PlayIcon,
+  PowerIcon,
+  RefreshIcon,
+} from "./icons";
+
+const TABS = [
+  { id: "games", label: "Игры" },
+  { id: "catalog", label: "Каталог" },
+  { id: "settings", label: "Настройки" },
+];
+
+const CARD_STEP = 150;
+
+function clamp(value, min, max) {
+  return Math.min(Math.max(value, min), max);
+}
+
+function initialOf(title) {
+  return (title || "?").trim().charAt(0).toUpperCase();
+}
+
+function useClock() {
+  const [time, setTime] = useState(() => new Date());
+  useEffect(() => {
+    const id = setInterval(() => setTime(new Date()), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return time.toLocaleTimeString("ru-RU", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function useGamepad(handlers, enabled = true) {
+  const [connected, setConnected] = useState(false);
+  const latest = useRef(handlers);
+  latest.current = handlers;
+
+  useEffect(() => {
+    if (!enabled) return undefined;
+    let frame = 0;
+    let previous = {};
+    let held = { left: 0, right: 0 };
+    let padSeen = false;
+    let readyAt = 0;
+
+    const press = (key, action, repeatable = false, now = 0) => {
+      const active = !!key;
+      if (active && !previous[action]) {
+        previous[action] = true;
+        latest.current[action]?.();
+        if (repeatable) held[action] = now + 330;
+      } else if (!active && previous[action]) {
+        previous[action] = false;
+        held[action] = 0;
+      } else if (active && repeatable && now >= (held[action] || 0)) {
+        latest.current[action]?.();
+        held[action] = now + 150;
+      }
+    };
+
+    const poll = () => {
+      const now = performance.now();
+      const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+      const pad = Array.from(pads).find((item) => item && item.connected);
+      setConnected((value) => (value === !!pad ? value : !!pad));
+      if (pad && !padSeen) {
+        padSeen = true;
+        readyAt = now + 900;
+        previous = {};
+        held = { left: 0, right: 0 };
+      } else if (!pad) {
+        padSeen = false;
+        previous = {};
+        held = { left: 0, right: 0 };
+      }
+      if (pad) {
+        const button = (index) => !!pad.buttons[index]?.pressed;
+        const states = {
+          onPrev: button(14),
+          onNext: button(15),
+          onTabPrev: button(4),
+          onTabNext: button(5),
+          onConfirm: button(0),
+          onBack: button(1),
+          onMenu: button(3) || button(9),
+          onUp: button(12),
+          onDown: button(13),
+        };
+        if (now < readyAt) {
+          previous = { ...states };
+        } else {
+          press(states.onPrev, "onPrev", false, now);
+          press(states.onNext, "onNext", false, now);
+          press(states.onTabPrev, "onTabPrev", false, now);
+          press(states.onTabNext, "onTabNext", false, now);
+          press(states.onConfirm, "onConfirm", false, now);
+          press(states.onBack, "onBack", false, now);
+          press(states.onMenu, "onMenu", false, now);
+          press(states.onUp, "onUp", false, now);
+          press(states.onDown, "onDown", false, now);
+        }
+      }
+      frame = requestAnimationFrame(poll);
+    };
+
+    const onConnected = () => setConnected(true);
+    const onDisconnected = () => setConnected(false);
+    window.addEventListener("gamepadconnected", onConnected);
+    window.addEventListener("gamepaddisconnected", onDisconnected);
+    frame = requestAnimationFrame(poll);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("gamepadconnected", onConnected);
+      window.removeEventListener("gamepaddisconnected", onDisconnected);
+    };
+  }, [enabled]);
+
+  return connected;
+}
+
+function Art({ url, title, className = "" }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [url]);
+  return (
+    <div className={`art ${className}`}>
+      <div className="art-fallback">
+        <span className="fallback-letter">{initialOf(title)}</span>
+        <span className="fallback-title">{title}</span>
+      </div>
+      {url && !failed ? (
+        <img
+          src={url}
+          alt=""
+          draggable="false"
+          loading="eager"
+          onError={() => setFailed(true)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function Ambient({ url, title }) {
+  const key = useRef(1);
+  const currentRef = useRef({ key: 0, url, title });
+  const [current, setCurrent] = useState(currentRef.current);
+  const [previous, setPrevious] = useState(null);
+
+  useEffect(() => {
+    if (currentRef.current.url === url && currentRef.current.title === title) {
+      return undefined;
+    }
+    const old = currentRef.current;
+    const next = { key: key.current++, url, title };
+    currentRef.current = next;
+    setPrevious(old);
+    setCurrent(next);
+    const id = setTimeout(() => setPrevious(null), 430);
+    return () => clearTimeout(id);
+  }, [url, title]);
+
+  const renderLayer = (layer, isCurrent) => (
+    <div
+      key={layer.key}
+      className={`ambient-layer ${layer.url ? "with-art" : "fallback"} ${
+        isCurrent ? "is-current" : ""
+      }`}
+      style={
+        layer.url ? { backgroundImage: `url("${layer.url}")` } : undefined
+      }
+    >
+      {!layer.url ? (
+        <>
+          <div className="ambient-glow" />
+          <span className="ambient-letter">{initialOf(layer.title)}</span>
+        </>
+      ) : null}
+    </div>
+  );
+
+  return (
+    <div className="ambient" aria-hidden="true">
+      {previous ? renderLayer(previous, false) : null}
+      {renderLayer(current, true)}
+      <div className="ambient-shade" />
+      <div className="ambient-top" />
+    </div>
+  );
+}
+
+function TopBar({ tab, onTab, connected, clock }) {
+  return (
+    <header className="topbar">
+      <div className="top-left">
+        <div className="brand" aria-label="Orbita">
+          <span className="brand-mark" />
+          <span>Orbita</span>
+        </div>
+        <nav className="tabs" aria-label="Разделы">
+          {TABS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={`tab ${tab === item.id ? "active" : ""}`}
+              onClick={() => onTab(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+      </div>
+      <div className="system">
+        <span className="clock">{clock}</span>
+        <GamepadIcon active={connected} />
+      </div>
+    </header>
+  );
+}
+
+function Carousel({ items, selected, onSelect, onActivate, catalog = false }) {
+  const track = useRef(null);
+  const [hovered, setHovered] = useState(null);
+
+  const handleWheel = (event) => {
+    if (Math.abs(event.deltaY) < Math.abs(event.deltaX)) return;
+    event.preventDefault();
+    if (event.deltaY > 0) onSelect(selected + 1);
+    if (event.deltaY < 0) onSelect(selected - 1);
+  };
+
+  return (
+    <div className="carousel" onWheel={handleWheel}>
+      <div
+        ref={track}
+        className="track"
+        style={{ transform: `translate3d(${-selected * CARD_STEP}px, 0, 0)` }}
+      >
+        {items.map((item, index) => {
+          const active = index === selected;
+          const status = item.status;
+          return (
+            <button
+              key={`${item.id}-${index}`}
+              type="button"
+              className={`card ${active ? "is-active" : ""} ${
+                hovered === index ? "is-hovered" : ""
+              }`}
+              aria-label={item.title}
+              aria-current={active ? "true" : undefined}
+              tabIndex={active ? 0 : -1}
+              onMouseEnter={() => setHovered(index)}
+              onMouseLeave={() => setHovered(null)}
+              onClick={() => {
+                if (active) {
+                  onActivate();
+                } else {
+                  onSelect(index);
+                }
+              }}
+            >
+              <Art url={item.cover} title={item.title} />
+              {catalog ? (
+                <span className={`card-status ${status}`}>
+                  {status === "installed" ? <CheckIcon /> : null}
+                  {status === "downloading" ? (
+                    <span className="card-progress">
+                      <i style={{ width: `${Math.round(item.progress * 100)}%` }} />
+                    </span>
+                  ) : null}
+                  {status === "failed" ? <b>!</b> : null}
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function Cta({ children, onClick, disabled, icon, glass = false }) {
+  return (
+    <button
+      type="button"
+      className={`cta ${glass ? "glass" : ""}`}
+      onClick={onClick}
+      disabled={disabled}
+    >
+      {icon}
+      <span>{children}</span>
+    </button>
+  );
+}
+
+function Menu({ tab, item, game, onClose, onRefresh, onCatalog, onQuit }) {
+  return (
+    <>
+      <button
+        type="button"
+        className="menu-scrim"
+        aria-label="Закрыть меню"
+        onClick={onClose}
+      />
+      <div className="menu" role="dialog" aria-label="Дополнительно">
+        {tab === "catalog" && item ? (
+          <div className="menu-note">
+            <p>{item.description}</p>
+            <span>
+              {item.author} · {item.genre} · только freeware / homebrew
+            </span>
+          </div>
+        ) : null}
+        {tab === "games" && game ? (
+          <div className="menu-note">
+            <p>{game.file}</p>
+            <span>
+              {game.mapper} · {game.size} · PRG {game.prg_kb}K
+              {game.chr_kb === 0 ? " · CHR RAM" : ` · CHR ${game.chr_kb}K`}
+            </span>
+          </div>
+        ) : null}
+        <button type="button" className="menu-item" onClick={onRefresh}>
+          <RefreshIcon />
+          <span>{tab === "catalog" ? "Обновить каталог" : "Обновить библиотеку"}</span>
+        </button>
+        {tab === "games" ? (
+          <button type="button" className="menu-item" onClick={onCatalog}>
+            <DownloadIcon />
+            <span>Открыть каталог</span>
+          </button>
+        ) : null}
+        <button type="button" className="menu-item" onClick={onQuit}>
+          <PowerIcon />
+          <span>Выход</span>
+        </button>
+      </div>
+    </>
+  );
+}
+
+function Settings({ settings, dirs, connected, onToggle }) {
+  return (
+    <section className="settings">
+      <h1>Настройки</h1>
+      <div className="settings-list">
+        <div className="setting-row">
+          <div>
+            <div className="setting-title">Звук</div>
+            <div className="setting-sub">Выключить звук эмулятора</div>
+          </div>
+          <button
+            type="button"
+            className={`toggle ${settings.mute ? "on" : ""}`}
+            role="switch"
+            aria-checked={settings.mute}
+            aria-label="Выключить звук"
+            onClick={() => onToggle("mute", !settings.mute)}
+          >
+            <span />
+          </button>
+        </div>
+        <div className="setting-row">
+          <div>
+            <div className="setting-title">Полный экран</div>
+            <div className="setting-sub">Запускать игру в полноэкранном режиме</div>
+          </div>
+          <button
+            type="button"
+            className={`toggle ${settings.fullscreen ? "on" : ""}`}
+            role="switch"
+            aria-checked={settings.fullscreen}
+            aria-label="Полный экран"
+            onClick={() => onToggle("fullscreen", !settings.fullscreen)}
+          >
+            <span />
+          </button>
+        </div>
+        <div className="setting-row">
+          <div>
+            <div className="setting-title">Геймпад</div>
+            <div className="setting-sub">
+              {connected ? "Подключён" : "Не подключён"}
+            </div>
+          </div>
+        </div>
+        <div className="setting-row">
+          <div>
+            <div className="setting-title">Папки ROM</div>
+            <div className="setting-sub ellipsis">
+              {dirs.length ? dirs.join("  ·  ") : "roms/"}
+            </div>
+          </div>
+        </div>
+        <div className="setting-row">
+          <div>
+            <div className="setting-title">Версия</div>
+            <div className="setting-sub">Orbita 0.1.0 · NES / Dendy</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export default function App() {
+  const [tab, setTab] = useState("games");
+  const [games, setGames] = useState([]);
+  const [catalog, setCatalog] = useState([]);
+  const [dirs, setDirs] = useState([]);
+  const [gameIndex, setGameIndex] = useState(0);
+  const [catalogIndex, setCatalogIndex] = useState(0);
+  const [settings, setSettings] = useState({ mute: false, fullscreen: false });
+  const [running, setRunning] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [toast, setToast] = useState(null);
+  const clock = useClock();
+  const padEnabled = !new URLSearchParams(window.location.search).has("nopad");
+  const toastTimer = useRef(0);
+  const prevRunning = useRef(false);
+  const prevStatus = useRef(new Map());
+
+  const displayGames = useMemo(
+    () => games.map((game) => ({ ...game, cover: coverFor(game) })),
+    [games],
+  );
+  const selectedGame = displayGames[gameIndex] || null;
+  const gameByFile = useMemo(
+    () => new Map(displayGames.map((game) => [game.file, game])),
+    [displayGames],
+  );
+  const displayCatalog = useMemo(
+    () =>
+      catalog.map((item) => {
+        const installedGame = item.installed
+          ? gameByFile.get(item.file)
+          : null;
+        return {
+          ...item,
+          cover: installedGame?.cover || coverFor(item),
+        };
+      }),
+    [catalog, gameByFile],
+  );
+  const selectedItem = displayCatalog[catalogIndex] || null;
+  const activeItem = tab === "catalog" ? selectedItem : selectedGame;
+  const ambientUrl =
+    tab === "catalog" ? selectedItem?.cover : selectedGame?.cover;
+  const ambientTitle = activeItem?.title || "Orbita";
+
+  const showToast = useCallback((text) => {
+    setToast({ text, id: Date.now() });
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 3400);
+  }, []);
+
+  const loadGames = useCallback(async () => {
+    const data = await api.games();
+    setGames(data.games || []);
+    setDirs(data.dirs || []);
+    setGameIndex((index) => clamp(index, 0, Math.max(0, (data.games || []).length - 1)));
+  }, []);
+
+  const loadCatalog = useCallback(async () => {
+    const data = await api.store();
+    setCatalog(data.items || []);
+    setCatalogIndex((index) =>
+      clamp(index, 0, Math.max(0, (data.items || []).length - 1)),
+    );
+    prevStatus.current = new Map(
+      (data.items || []).map((item) => [item.id, item.status]),
+    );
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const [gamesData, storeData, settingsData, stateData] =
+          await Promise.all([
+            api.games(),
+            api.store(),
+            api.settings(),
+            api.state(),
+          ]);
+        if (!alive) return;
+        setGames(gamesData.games || []);
+        setDirs(gamesData.dirs || []);
+        setCatalog(storeData.items || []);
+        setSettings(settingsData);
+        setRunning(stateData.running ? stateData.title : null);
+        prevRunning.current = !!stateData.running;
+        prevStatus.current = new Map(
+          (storeData.items || []).map((item) => [item.id, item.status]),
+        );
+      } catch (error) {
+        if (alive) showToast(error.message);
+      } finally {
+        if (alive) setLoading(false);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [showToast]);
+
+  useEffect(() => {
+    if (tab === "settings") {
+      document.title = "Настройки — Orbita";
+    } else {
+      document.title = activeItem?.title
+        ? `${activeItem.title} — Orbita`
+        : "Orbita";
+    }
+  }, [tab, activeItem?.title]);
+
+  const missingCovers = games.some((game) => !game.cover);
+
+  useEffect(() => {
+    if (!missingCovers) return undefined;
+    let attempts = 0;
+    const id = setInterval(async () => {
+      attempts += 1;
+      try {
+        await loadGames();
+      } catch {
+        /* ignore transient errors */
+      }
+      if (attempts >= 20) clearInterval(id);
+    }, 1600);
+    return () => clearInterval(id);
+  }, [missingCovers, loadGames]);
+
+  const downloading = catalog.some((item) => item.status === "downloading");
+
+  useEffect(() => {
+    if (!downloading) return undefined;
+    let alive = true;
+    const id = setInterval(async () => {
+      try {
+        const data = await api.store();
+        if (!alive) return;
+        const items = data.items || [];
+        const finished = items.some(
+          (item) =>
+            item.status === "installed" &&
+            prevStatus.current.get(item.id) === "downloading",
+        );
+        setCatalog(items);
+        prevStatus.current = new Map(items.map((item) => [item.id, item.status]));
+        if (finished) {
+          await loadGames();
+          showToast("Игра добавлена в библиотеку");
+        }
+      } catch {
+        /* the UI keeps the last known state */
+      }
+    }, 420);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, [downloading, loadGames, showToast]);
+
+  useEffect(() => {
+    const id = setInterval(async () => {
+      try {
+        const state = await api.state();
+        setRunning(state.running ? state.title : null);
+        if (prevRunning.current && !state.running) {
+          await loadGames();
+          showToast("Игра завершена");
+        }
+        prevRunning.current = !!state.running;
+      } catch {
+        /* ignore transient errors */
+      }
+    }, 1200);
+    return () => clearInterval(id);
+  }, [loadGames, showToast]);
+
+  const moveSelection = useCallback(
+    (delta) => {
+      if (tab === "games" && games.length) {
+        setGameIndex((index) => clamp(index + delta, 0, games.length - 1));
+      }
+      if (tab === "catalog" && catalog.length) {
+        setCatalogIndex((index) => clamp(index + delta, 0, catalog.length - 1));
+      }
+    },
+    [tab, games.length, catalog.length],
+  );
+
+  const selectIndex = useCallback(
+    (index) => {
+      if (tab === "games") {
+        setGameIndex(clamp(index, 0, Math.max(0, games.length - 1)));
+      }
+      if (tab === "catalog") {
+        setCatalogIndex(clamp(index, 0, Math.max(0, catalog.length - 1)));
+      }
+    },
+    [tab, games.length, catalog.length],
+  );
+
+  const cycleTab = useCallback((delta) => {
+    setTab((current) => {
+      const index = TABS.findIndex((item) => item.id === current);
+      return TABS[(index + delta + TABS.length) % TABS.length].id;
+    });
+    setMenuOpen(false);
+  }, []);
+
+  const launch = useCallback(
+    async (game) => {
+      if (!game || busy) return;
+      if (running) {
+        showToast("Игра уже запущена");
+        return;
+      }
+      setBusy(true);
+      try {
+        const result = await api.launch(game.id);
+        setRunning(result.title || game.title);
+        prevRunning.current = true;
+        showToast(`Запускаем ${game.title}`);
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [busy, running, showToast],
+  );
+
+  const download = useCallback(
+    async (item) => {
+      if (!item || busy) return;
+      setBusy(true);
+      try {
+        await api.download(item.id);
+        prevStatus.current.set(item.id, "downloading");
+        setCatalog((items) =>
+          items.map((entry) =>
+            entry.id === item.id
+              ? { ...entry, status: "downloading", progress: 0 }
+              : entry,
+          ),
+        );
+        showToast("Загрузка началась");
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [busy, showToast],
+  );
+
+  const confirm = useCallback(() => {
+    if (menuOpen) return;
+    if (tab === "games") {
+      launch(selectedGame);
+      return;
+    }
+    if (tab === "catalog" && selectedItem) {
+      if (selectedItem.status === "installed" && selectedItem.game_id) {
+        launch({ id: selectedItem.game_id, title: selectedItem.title });
+      } else if (selectedItem.status !== "downloading") {
+        download(selectedItem);
+      }
+    }
+  }, [menuOpen, tab, selectedGame, selectedItem, launch, download]);
+
+  const quit = useCallback(() => {
+    api.quit();
+    window.setTimeout(() => window.close(), 120);
+  }, []);
+
+  const back = useCallback(() => {
+    if (menuOpen) {
+      setMenuOpen(false);
+      return;
+    }
+    if (tab !== "games") {
+      setTab("games");
+      return;
+    }
+    quit();
+  }, [menuOpen, tab, quit]);
+
+  const toggleSetting = useCallback(
+    async (key, value) => {
+      const next = { ...settings, [key]: value };
+      setSettings(next);
+      try {
+        await api.saveSettings({ [key]: value });
+      } catch (error) {
+        showToast(error.message);
+      }
+    },
+    [settings, showToast],
+  );
+
+  const connected = useGamepad({
+    onPrev: () => {
+      if (!menuOpen) moveSelection(-1);
+    },
+    onNext: () => {
+      if (!menuOpen) moveSelection(1);
+    },
+    onTabPrev: () => cycleTab(-1),
+    onTabNext: () => cycleTab(1),
+    onConfirm: confirm,
+    onBack: back,
+    onMenu: () => setMenuOpen((value) => !value),
+    onUp: () => {
+      if (!menuOpen) cycleTab(-1);
+    },
+    onDown: () => {
+      if (!menuOpen) cycleTab(1);
+    },
+  }, padEnabled);
+
+  useEffect(() => {
+    const onKey = (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key === "Tab") {
+        event.preventDefault();
+        cycleTab(event.shiftKey ? -1 : 1);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        back();
+        return;
+      }
+      if (tab === "settings") return;
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        if (menuOpen) setMenuOpen(false);
+        moveSelection(-1);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        if (menuOpen) setMenuOpen(false);
+        moveSelection(1);
+      } else if (event.key === "Enter" && !event.repeat) {
+        event.preventDefault();
+        confirm();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tab, menuOpen, cycleTab, back, moveSelection, confirm]);
+
+  const refresh = useCallback(async () => {
+    setMenuOpen(false);
+    try {
+      if (tab === "catalog") {
+        await loadCatalog();
+        showToast("Каталог обновлён");
+      } else {
+        await loadGames();
+        showToast("Библиотека обновлена");
+      }
+    } catch (error) {
+      showToast(error.message);
+    }
+  }, [tab, loadCatalog, loadGames, showToast]);
+
+  const catalogAction = (() => {
+    if (!selectedItem) return null;
+    if (selectedItem.status === "downloading") {
+      return {
+        label: `Загрузка ${Math.round(selectedItem.progress * 100)}%`,
+        disabled: true,
+        icon: <DownloadIcon />,
+      };
+    }
+    if (selectedItem.status === "installed") {
+      return {
+        label: running ? "Игра запущена" : "Играть",
+        disabled: !!running,
+        icon: <PlayIcon />,
+        action: () =>
+          selectedItem.game_id &&
+          launch({ id: selectedItem.game_id, title: selectedItem.title }),
+      };
+    }
+    return {
+      label: selectedItem.status === "failed" ? "Повторить" : "Скачать",
+      disabled: false,
+      icon: <DownloadIcon />,
+      action: () => download(selectedItem),
+    };
+  })();
+
+  if (loading) {
+    return (
+      <div className="app loading-screen">
+        <div className="loading-brand">
+          <span className="brand-mark" />
+          <span>Orbita</span>
+        </div>
+        <span className="loading-text">Загрузка</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="app">
+      <Ambient url={ambientUrl} title={ambientTitle} />
+      <TopBar tab={tab} onTab={(value) => { setTab(value); setMenuOpen(false); }} connected={connected} clock={clock} />
+
+      {tab === "settings" ? (
+        <Settings
+          settings={settings}
+          dirs={dirs}
+          connected={connected}
+          onToggle={toggleSetting}
+        />
+      ) : (
+        <>
+          <Carousel
+            items={tab === "games" ? displayGames : displayCatalog}
+            selected={tab === "games" ? gameIndex : catalogIndex}
+            onSelect={selectIndex}
+            onActivate={tab === "games" ? () => launch(selectedGame) : confirm}
+            catalog={tab === "catalog"}
+          />
+
+          <section className="hero" key={`${tab}-${activeItem?.id || "empty"}`}>
+            {activeItem ? (
+              <>
+                <h1>{activeItem.title}</h1>
+                <p className="meta">
+                  {tab === "games"
+                    ? `Nintendo NES / Dendy · ${activeItem.mapper} · ${activeItem.size}`
+                    : `${activeItem.author} · ${activeItem.genre} · ${activeItem.size}`}
+                </p>
+                <div className="actions">
+                  {tab === "games" ? (
+                    <Cta
+                      onClick={() => launch(selectedGame)}
+                      disabled={!!running || busy}
+                      icon={<PlayIcon />}
+                    >
+                      {running ? "Игра запущена" : "Играть"}
+                    </Cta>
+                  ) : catalogAction ? (
+                    <Cta
+                      onClick={catalogAction.action}
+                      disabled={catalogAction.disabled || busy}
+                      icon={catalogAction.icon}
+                    >
+                      {catalogAction.label}
+                    </Cta>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="circle-button"
+                    aria-label="Дополнительно"
+                    onClick={() => setMenuOpen((value) => !value)}
+                  >
+                    <EllipsisIcon />
+                  </button>
+                  {tab === "catalog" && selectedItem?.status === "downloading" ? (
+                    <span className="download-line">
+                      <i style={{ width: `${Math.round(selectedItem.progress * 100)}%` }} />
+                    </span>
+                  ) : null}
+                </div>
+              </>
+            ) : (
+              <>
+                <h1>Игр пока нет</h1>
+                <p className="meta">Положи .nes в roms/ или укажи --library-dir</p>
+                <div className="actions">
+                  <Cta onClick={refresh} icon={<RefreshIcon />}>
+                    Обновить
+                  </Cta>
+                </div>
+              </>
+            )}
+          </section>
+        </>
+      )}
+
+      {menuOpen ? (
+        <Menu
+          tab={tab}
+          item={selectedItem}
+          game={selectedGame}
+          onClose={() => setMenuOpen(false)}
+          onRefresh={refresh}
+          onCatalog={() => {
+            setTab("catalog");
+            setMenuOpen(false);
+          }}
+          onQuit={quit}
+        />
+      ) : null}
+
+      {toast ? (
+        <div className="toast" key={toast.id} role="status">
+          {toast.text}
+        </div>
+      ) : null}
+    </div>
+  );
+}

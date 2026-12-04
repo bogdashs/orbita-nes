@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, coverFor } from "./api";
+import orbitaLogo from "./assets/orbita-logo.jpg";
+import orbitaMark from "./assets/orbita-mark.jpg";
 import {
   CheckIcon,
   DownloadIcon,
@@ -18,6 +20,7 @@ const TABS = [
 ];
 
 const CARD_STEP = 150;
+const GAMES_PAGE_SIZE = 80;
 
 function clamp(value, min, max) {
   return Math.min(Math.max(value, min), max);
@@ -208,7 +211,7 @@ function TopBar({ tab, onTab, connected, clock, onSearch }) {
     <header className="topbar">
       <div className="top-left">
         <div className="brand" aria-label="Orbita">
-          <span className="brand-mark" />
+          <img className="brand-mark" src={orbitaMark} alt="" />
           <span>Orbita</span>
         </div>
         <nav className="tabs" aria-label="Разделы">
@@ -539,6 +542,8 @@ function Settings({ settings, dirs, connected, onToggle }) {
 export default function App() {
   const [tab, setTab] = useState("games");
   const [games, setGames] = useState([]);
+  const [gamesTotal, setGamesTotal] = useState(0);
+  const [libraryRevision, setLibraryRevision] = useState(0);
   const [catalog, setCatalog] = useState([]);
   const [dirs, setDirs] = useState([]);
   const [gameIndex, setGameIndex] = useState(0);
@@ -560,6 +565,7 @@ export default function App() {
   const prevRunning = useRef(false);
   const prevStatus = useRef(new Map());
   const searchInputRef = useRef(null);
+  const libraryGeneration = useRef(0);
 
   const displayGames = useMemo(
     () => games.map((game) => ({ ...game, cover: coverFor(game) })),
@@ -634,10 +640,45 @@ export default function App() {
   }, []);
 
   const loadGames = useCallback(async () => {
-    const data = await api.games();
-    setGames(data.games || []);
+    const generation = ++libraryGeneration.current;
+    const data = await api.games(0, GAMES_PAGE_SIZE);
+    if (generation !== libraryGeneration.current) return data;
+    const items = data.games || [];
+    setGames(items);
+    setGamesTotal(
+      Number.isFinite(data.total) ? data.total : items.length,
+    );
     setDirs(data.dirs || []);
-    setGameIndex((index) => clamp(index, 0, Math.max(0, (data.games || []).length - 1)));
+    setGameIndex((index) => clamp(index, 0, Math.max(0, items.length - 1)));
+    setLibraryRevision((value) => value + 1);
+    return data;
+  }, []);
+
+  const refreshGameAt = useCallback(async (index) => {
+    if (index < 0) return;
+    const data = await api.games(index, 1);
+    const game = (data.games || [])[0];
+    if (!game) return;
+    setGamesTotal((value) =>
+      Number.isFinite(data.total) ? data.total : value,
+    );
+    setGames((current) => {
+      const existing = current.findIndex((entry) => entry.id === game.id);
+      if (existing >= 0) {
+        const previous = current[existing];
+        if (
+          previous.cover === game.cover &&
+          previous.cover_http === game.cover_http
+        ) {
+          return current;
+        }
+        const next = current.slice();
+        next[existing] = { ...previous, ...game };
+        return next;
+      }
+      if (index === current.length) return [...current, game];
+      return current;
+    });
   }, []);
 
   const loadCatalog = useCallback(async () => {
@@ -653,17 +694,22 @@ export default function App() {
 
   useEffect(() => {
     let alive = true;
+    const generation = ++libraryGeneration.current;
     (async () => {
       try {
         const [gamesData, storeData, settingsData, stateData] =
           await Promise.all([
-            api.games(),
+            api.games(0, GAMES_PAGE_SIZE),
             api.store(),
             api.settings(),
             api.state(),
           ]);
-        if (!alive) return;
-        setGames(gamesData.games || []);
+        if (!alive || generation !== libraryGeneration.current) return;
+        const items = gamesData.games || [];
+        setGames(items);
+        setGamesTotal(
+          Number.isFinite(gamesData.total) ? gamesData.total : items.length,
+        );
         setDirs(gamesData.dirs || []);
         setCatalog(storeData.items || []);
         setSettings(settingsData);
@@ -682,6 +728,36 @@ export default function App() {
       alive = false;
     };
   }, [showToast]);
+
+  useEffect(() => {
+    if (games.length === 0 || games.length >= gamesTotal) return undefined;
+    const generation = libraryGeneration.current;
+    const offset = games.length;
+    let cancelled = false;
+    (async () => {
+      try {
+        const data = await api.games(offset, GAMES_PAGE_SIZE);
+        if (cancelled || generation !== libraryGeneration.current) return;
+        setGamesTotal((value) =>
+          Number.isFinite(data.total) ? data.total : value,
+        );
+        if (data.dirs?.length) setDirs(data.dirs);
+        setGames((current) => {
+          if (current.length !== offset) return current;
+          const seen = new Set(current.map((game) => game.id));
+          const appended = (data.games || []).filter(
+            (game) => !seen.has(game.id),
+          );
+          return appended.length ? [...current, ...appended] : current;
+        });
+      } catch {
+        /* leftover pages retry after the next library revision */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [games.length, gamesTotal, libraryRevision]);
 
   useEffect(() => {
     const id = window.setTimeout(() => setBootMinElapsed(true), 450);
@@ -718,6 +794,9 @@ export default function App() {
         ? { id: selectedGame.id, cover: selectedGame.cover }
         : null;
   const coverMissing = !!coverTarget && !coverTarget.cover;
+  const coverGameIndex = coverTarget
+    ? displayGames.findIndex((game) => game.id === coverTarget.id)
+    : -1;
 
   useEffect(() => {
     if (!coverTarget || coverTarget.cover) return;
@@ -725,19 +804,19 @@ export default function App() {
   }, [coverTarget?.id, coverTarget?.cover]);
 
   useEffect(() => {
-    if (!coverMissing) return undefined;
+    if (!coverMissing || coverGameIndex < 0) return undefined;
     let attempts = 0;
     const id = setInterval(async () => {
       attempts += 1;
       try {
-        await loadGames();
+        await refreshGameAt(coverGameIndex);
       } catch {
         /* ignore transient errors */
       }
       if (attempts >= 20) clearInterval(id);
     }, 900);
     return () => clearInterval(id);
-  }, [coverMissing, loadGames]);
+  }, [coverMissing, coverGameIndex, refreshGameAt]);
 
   const downloading = catalog.some((item) => item.status === "downloading");
 
@@ -1257,17 +1336,7 @@ export default function App() {
           aria-live="polite"
           aria-label="Загрузка библиотеки"
         >
-          <div className="loading-orbit" aria-hidden="true">
-            <span className="loading-ring ring-outer" />
-            <span className="loading-ring ring-middle" />
-            <span className="loading-ring ring-inner" />
-            <span className="loading-arc" />
-            <span className="loading-satellite-orbit">
-              <span className="loading-satellite" />
-            </span>
-            <span className="brand-mark loading-mark" />
-          </div>
-          <div className="loading-wordmark">Orbita</div>
+          <img className="loading-logo" src={orbitaLogo} alt="" />
           <div className="loading-progress" aria-hidden="true">
             <span />
           </div>

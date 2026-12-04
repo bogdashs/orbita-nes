@@ -25,7 +25,8 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  games: () => request("/api/games"),
+  games: (offset = 0, limit = 80) =>
+    request(`/api/games?offset=${offset}&limit=${limit}`),
   store: () => request("/api/store"),
   state: () => request("/api/state"),
   settings: () => request("/api/settings"),

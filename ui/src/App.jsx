@@ -67,6 +67,25 @@ function platformMeta(item, tab) {
     .join(" · ");
 }
 
+// Deterministic monochrome art direction for games without a generated cover.
+// Every card/background gets its own slowly moving light instead of a static
+// fallback, so transitions stay alive across the whole library.
+function fallbackVars(title) {
+  const text = String(title || "?");
+  let hash = 2166136261;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  hash >>>= 0;
+  return {
+    "--fallback-x": `${22 + (hash % 56)}%`,
+    "--fallback-y": `${16 + ((hash >>> 8) % 60)}%`,
+    "--fallback-angle": `${118 + ((hash >>> 16) % 96)}deg`,
+    "--fallback-delay": `${-((hash >>> 24) % 90) / 10}s`,
+  };
+}
+
 function clamp(value, min, max) {
   return Math.min(Math.max(value, min), max);
 }
@@ -232,12 +251,13 @@ function Art({ url, title, className = "" }) {
   useEffect(() => setFailed(false), [url]);
   return (
     <div className={`art ${className}`}>
-      <div className="art-fallback">
+      <div className="art-fallback" style={fallbackVars(title)}>
         <span className="fallback-letter">{initialOf(title)}</span>
         <span className="fallback-title">{title}</span>
       </div>
       {url && !failed ? (
         <img
+          key={url}
           src={url}
           alt=""
           draggable="false"
@@ -274,9 +294,10 @@ function Ambient({ url, title }) {
       className={`ambient-layer ${layer.url ? "with-art" : "fallback"} ${
         isCurrent ? "is-current" : ""
       }`}
-      style={
-        layer.url ? { backgroundImage: `url("${layer.url}")` } : undefined
-      }
+      style={{
+        ...fallbackVars(layer.title),
+        ...(layer.url ? { backgroundImage: `url("${layer.url}")` } : {}),
+      }}
     >
       {!layer.url ? (
         <>

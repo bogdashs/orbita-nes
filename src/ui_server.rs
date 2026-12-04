@@ -1,11 +1,16 @@
+use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -38,6 +43,9 @@ struct AppState {
     mute: Mutex<bool>,
     store: Mutex<StoreRuntime>,
     running: Mutex<Option<String>>,
+    games: Mutex<Vec<games::GameInfo>>,
+    cover_queue: Mutex<HashSet<String>>,
+    cover_tx: Sender<games::GameInfo>,
     quit: AtomicBool,
 }
 
@@ -53,6 +61,8 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
             }
         })
         .collect();
+    let initial_games = games::scan(dirs);
+    let (cover_tx, cover_rx) = mpsc::channel::<games::GameInfo>();
     let state = Arc::new(AppState {
         dirs: dirs.to_vec(),
         scale,
@@ -63,8 +73,38 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
             active: None,
         }),
         running: Mutex::new(None),
+        games: Mutex::new(initial_games),
+        cover_queue: Mutex::new(HashSet::new()),
+        cover_tx,
         quit: AtomicBool::new(false),
     });
+
+    {
+        let state = Arc::clone(&state);
+        thread::spawn(move || {
+            while let Ok(info) = cover_rx.recv() {
+                if !games::cover_cache_path(&info).exists() {
+                    if let Err(error) = games::cover_png(&info) {
+                        eprintln!("ui: cover {}: {error}", info.title);
+                    }
+                }
+                state.cover_queue.lock().unwrap().remove(&info.id);
+            }
+        });
+    }
+    {
+        let ids: Vec<String> = state
+            .games
+            .lock()
+            .unwrap()
+            .iter()
+            .take(8)
+            .map(|game| game.id.clone())
+            .collect();
+        for id in ids {
+            enqueue_cover(&state, &id);
+        }
+    }
 
     let server =
         Arc::new(Server::http(("127.0.0.1", 0)).map_err(|error| anyhow!("UI server: {error}"))?);
@@ -88,11 +128,6 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
         .unwrap_or_else(|| url.clone());
     eprintln!("ui: {url}");
     eprintln!("ui app: {app_url}");
-
-    {
-        let state = Arc::clone(&state);
-        thread::spawn(move || prewarm_covers(&state));
-    }
 
     let workers = std::env::var("EMDENDI_UI_WORKERS")
         .ok()
@@ -136,12 +171,37 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
     Ok(())
 }
 
-fn prewarm_covers(state: &AppState) {
-    for game in games::scan(&state.dirs) {
-        match games::cover_png(&game) {
-            Ok(_) => {}
-            Err(error) => eprintln!("ui: cover {}: {error}", game.title),
-        }
+fn enqueue_cover(state: &Arc<AppState>, id: &str) {
+    let info = {
+        state
+            .games
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|game| game.id == id)
+            .cloned()
+    };
+    let Some(info) = info else {
+        return;
+    };
+    if games::cover_cache_path(&info).exists() {
+        return;
+    }
+    let mut queue = state.cover_queue.lock().unwrap();
+    if queue.insert(id.to_string()) {
+        let _ = state.cover_tx.send(info);
+    }
+}
+
+fn rescan_games(state: &Arc<AppState>) {
+    let fresh = games::scan(&state.dirs);
+    let ids: Vec<String> = {
+        let mut games = state.games.lock().unwrap();
+        *games = fresh;
+        games.iter().take(8).map(|game| game.id.clone()).collect()
+    };
+    for id in ids {
+        enqueue_cover(state, &id);
     }
 }
 
@@ -262,7 +322,26 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
             state.quit.store(true, Ordering::Relaxed);
             respond_json(request, StatusCode(200), json!({"ok": true}))
         }
+        (Method::Post, "/api/cover/request") => {
+            #[derive(Deserialize)]
+            struct CoverRequest {
+                id: String,
+            }
+            let values: CoverRequest = match serde_json::from_str(&body) {
+                Ok(values) => values,
+                Err(error) => {
+                    return respond_json(
+                        request,
+                        StatusCode(400),
+                        json!({"ok": false, "error": format!("bad request: {error}")}),
+                    )
+                }
+            };
+            enqueue_cover(state, &values.id);
+            respond_json(request, StatusCode(200), json!({"ok": true}))
+        }
         (Method::Post, "/api/refresh") => {
+            rescan_games(state);
             respond_json(request, StatusCode(200), json!({"ok": true}))
         }
         _ => {
@@ -284,7 +363,7 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
 }
 
 fn games_payload(state: &AppState) -> Value {
-    let games = games::scan(&state.dirs);
+    let games = state.games.lock().unwrap().clone();
     let items: Vec<Value> = games
         .iter()
         .map(|game| {
@@ -461,12 +540,16 @@ fn start_download(state: &Arc<AppState>, id: &str) -> Result<()> {
                 DownloadMsg::Done { index, path } => {
                     if let Ok(info) = games::parse_info(&path) {
                         eprintln!("ui: installed {} ({})", info.title, path.display());
-                        let cover_info = info.clone();
-                        thread::spawn(move || {
-                            if let Err(error) = games::cover_png(&cover_info) {
-                                eprintln!("ui: cover {}: {error}", cover_info.title);
-                            }
-                        });
+                        let game_id = info.id.clone();
+                        {
+                            let mut games = state.games.lock().unwrap();
+                            games.retain(|game| game.id != info.id);
+                            games.push(info);
+                            games.sort_by(|a, b| {
+                                a.title.to_lowercase().cmp(&b.title.to_lowercase())
+                            });
+                        }
+                        enqueue_cover(&state, &game_id);
                     }
                     runtime.status[index] = ItemStatus::Installed(path);
                     runtime.active = None;
@@ -487,10 +570,13 @@ fn start_download(state: &Arc<AppState>, id: &str) -> Result<()> {
 }
 
 fn launch_game(state: &Arc<AppState>, id: &str) -> Result<String> {
-    let games = games::scan(&state.dirs);
-    let game = games
-        .into_iter()
+    let game = state
+        .games
+        .lock()
+        .unwrap()
+        .iter()
         .find(|game| game.id == id)
+        .cloned()
         .context("game not found")?;
     {
         if state.running.lock().unwrap().is_some() {
@@ -522,8 +608,14 @@ fn launch_game(state: &Arc<AppState>, id: &str) -> Result<String> {
 }
 
 fn serve_cover(request: Request, state: &AppState, id: &str) -> Result<()> {
-    let games = games::scan(&state.dirs);
-    let Some(game) = games.into_iter().find(|game| game.id == id) else {
+    let game = state
+        .games
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|game| game.id == id)
+        .cloned();
+    let Some(game) = game else {
         return respond_data(
             request,
             StatusCode(404),
@@ -598,10 +690,32 @@ fn read_asset_from_disk(path: &str) -> Option<Vec<u8>> {
 
 fn respond_json(request: Request, status: StatusCode, value: Value) -> Result<()> {
     let body = serde_json::to_vec(&value)?;
+    if body.len() > 2048 {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&body)?;
+        let compressed = encoder.finish()?;
+        return respond_data_encoded(
+            request,
+            status,
+            &compressed,
+            "application/json; charset=utf-8",
+            Some("gzip"),
+        );
+    }
     respond_data(request, status, &body, "application/json; charset=utf-8")
 }
 
 fn respond_data(request: Request, status: StatusCode, body: &[u8], mime: &str) -> Result<()> {
+    respond_data_encoded(request, status, body, mime, None)
+}
+
+fn respond_data_encoded(
+    request: Request,
+    status: StatusCode,
+    body: &[u8],
+    mime: &str,
+    encoding: Option<&str>,
+) -> Result<()> {
     let content_type = Header::from_bytes(&b"Content-Type"[..], mime.as_bytes())
         .map_err(|_| anyhow!("invalid content type"))?;
     let cache = Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..])
@@ -619,15 +733,20 @@ fn respond_data(request: Request, status: StatusCode, body: &[u8], mime: &str) -
     let allow_private =
         Header::from_bytes(&b"Access-Control-Allow-Private-Network"[..], &b"true"[..])
             .map_err(|_| anyhow!("invalid CORS header"))?;
-    let response = Response::from_data(body.to_vec())
+    let mut response = Response::from_data(body.to_vec())
         .with_status_code(status)
         .with_header(content_type)
         .with_header(cache)
         .with_header(allow_origin)
         .with_header(allow_headers)
         .with_header(allow_methods)
-        .with_header(allow_private)
-        .with_chunked_threshold(usize::MAX);
+        .with_header(allow_private);
+    if let Some(encoding) = encoding {
+        let header = Header::from_bytes(&b"Content-Encoding"[..], encoding.as_bytes())
+            .map_err(|_| anyhow!("invalid encoding header"))?;
+        response = response.with_header(header);
+    }
+    let response = response.with_chunked_threshold(usize::MAX);
     request.respond(response)?;
     Ok(())
 }

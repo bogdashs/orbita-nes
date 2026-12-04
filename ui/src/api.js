@@ -44,6 +44,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ id }),
     }),
+  requestCover: (id) =>
+    request("/api/cover/request", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
   refresh: () => request("/api/refresh", { method: "POST", body: "{}" }),
   quit: () => {
     fetch(`${API_BASE}/api/quit`, {

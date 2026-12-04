@@ -228,6 +228,10 @@ function TopBar({ tab, onTab, connected, clock }) {
 function Carousel({ items, selected, onSelect, onActivate, catalog = false }) {
   const track = useRef(null);
   const [hovered, setHovered] = useState(null);
+  const start = Math.max(0, selected - 8);
+  const end = Math.min(items.length, selected + 20);
+  const visible = items.slice(start, end);
+  const localSelected = selected - start;
 
   const handleWheel = (event) => {
     if (Math.abs(event.deltaY) < Math.abs(event.deltaX)) return;
@@ -241,9 +245,12 @@ function Carousel({ items, selected, onSelect, onActivate, catalog = false }) {
       <div
         ref={track}
         className="track"
-        style={{ transform: `translate3d(${-selected * CARD_STEP}px, 0, 0)` }}
+        style={{
+          transform: `translate3d(${-localSelected * CARD_STEP}px, 0, 0)`,
+        }}
       >
-        {items.map((item, index) => {
+        {visible.map((item, localIndex) => {
+          const index = start + localIndex;
           const active = index === selected;
           const status = item.status;
           return (
@@ -523,10 +530,23 @@ export default function App() {
     }
   }, [tab, activeItem?.title]);
 
-  const missingCovers = games.some((game) => !game.cover);
+  const coverTarget =
+    tab === "catalog"
+      ? selectedItem?.game_id
+        ? { id: selectedItem.game_id, cover: selectedItem.cover }
+        : null
+      : selectedGame
+        ? { id: selectedGame.id, cover: selectedGame.cover }
+        : null;
+  const coverMissing = !!coverTarget && !coverTarget.cover;
 
   useEffect(() => {
-    if (!missingCovers) return undefined;
+    if (!coverTarget || coverTarget.cover) return;
+    api.requestCover(coverTarget.id).catch(() => {});
+  }, [coverTarget?.id, coverTarget?.cover]);
+
+  useEffect(() => {
+    if (!coverMissing) return undefined;
     let attempts = 0;
     const id = setInterval(async () => {
       attempts += 1;
@@ -536,9 +556,9 @@ export default function App() {
         /* ignore transient errors */
       }
       if (attempts >= 20) clearInterval(id);
-    }, 1600);
+    }, 900);
     return () => clearInterval(id);
-  }, [missingCovers, loadGames]);
+  }, [coverMissing, loadGames]);
 
   const downloading = catalog.some((item) => item.status === "downloading");
 

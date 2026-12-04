@@ -242,6 +242,7 @@ name = "emdendi"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "png",
  "rodio",
  "rust-embed",

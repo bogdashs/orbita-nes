@@ -1128,6 +1128,7 @@ export default function App() {
   const [gamesTotal, setGamesTotal] = useState(0);
   const [libraryRevision, setLibraryRevision] = useState(0);
   const [catalog, setCatalog] = useState([]);
+  const [catalogTotal, setCatalogTotal] = useState(0);
   const [dirs, setDirs] = useState([]);
   const [platformDirs, setPlatformDirs] = useState({});
   const [platformFilter, setPlatformFilter] = useState("all");
@@ -1156,6 +1157,7 @@ export default function App() {
   const prevStatus = useRef(new Map());
   const searchInputRef = useRef(null);
   const libraryGeneration = useRef(0);
+  const catalogLoading = useRef(false);
 
   const displayGames = useMemo(
     () =>
@@ -1290,30 +1292,55 @@ export default function App() {
   );
 
   const loadCatalog = useCallback(async () => {
-    const data = await api.store();
-    setCatalog(data.items || []);
+    const data = await api.store(0, GAMES_PAGE_SIZE);
+    const items = data.items || [];
+    setCatalog(items);
+    setCatalogTotal(
+      Number.isFinite(data.total) ? data.total : items.length,
+    );
     setCatalogIndex((index) =>
-      clamp(index, 0, Math.max(0, (data.items || []).length - 1)),
+      clamp(index, 0, Math.max(0, items.length - 1)),
     );
     prevStatus.current = new Map(
-      (data.items || []).map((item) => [item.id, item.status]),
+      items.map((item) => [item.id, item.status]),
     );
   }, []);
+
+  const loadMoreCatalog = useCallback(async () => {
+    if (catalogLoading.current) return;
+    const offset = catalog.length;
+    if (offset >= catalogTotal || offset === 0) return;
+    catalogLoading.current = true;
+    try {
+      const data = await api.store(offset, GAMES_PAGE_SIZE);
+      setCatalogTotal((value) =>
+        Number.isFinite(data.total) ? data.total : value,
+      );
+      setCatalog((current) => {
+        if (current.length !== offset) return current;
+        const seen = new Set(current.map((item) => item.id));
+        const appended = (data.items || []).filter(
+          (item) => !seen.has(item.id),
+        );
+        return appended.length ? [...current, ...appended] : current;
+      });
+    } catch {
+      /* the catalog keeps the current page */
+    } finally {
+      catalogLoading.current = false;
+    }
+  }, [catalog.length, catalogTotal]);
 
   useEffect(() => {
     let alive = true;
     const generation = ++libraryGeneration.current;
     (async () => {
       try {
-        const [gamesData, storeData, settingsData, stateData, runnersData, sourcesData] =
-          await Promise.all([
-            api.games(0, GAMES_PAGE_SIZE, "all"),
-            api.store(),
-            api.settings(),
-            api.state(),
-            api.runners(),
-            api.sources().catch(() => ({ sources: [], path: "" })),
-          ]);
+        const [gamesData, settingsData, stateData] = await Promise.all([
+          api.games(0, GAMES_PAGE_SIZE, "all"),
+          api.settings(),
+          api.state(),
+        ]);
         if (!alive || generation !== libraryGeneration.current) return;
         const items = gamesData.games || [];
         setGames(items);
@@ -1322,23 +1349,48 @@ export default function App() {
         );
         setDirs(gamesData.dirs || []);
         if (gamesData.library_dirs) setPlatformDirs(gamesData.library_dirs);
-        setCatalog(storeData.items || []);
         setSettings(settingsData);
-        setRunnerConfig(runnersData || { runners: [], path: "" });
-        setSources(sourcesData.sources || []);
-        setSourcesPath(sourcesData.path || "");
         setRunning(stateData.running ? stateData.title : null);
         setRunningPlatform(stateData.platform || null);
         prevRunning.current = !!stateData.running;
-        prevStatus.current = new Map(
-          (storeData.items || []).map((item) => [item.id, item.status]),
-        );
       } catch (error) {
         if (alive) showToast(error.message);
       } finally {
         if (alive) setBootDataReady(true);
       }
     })();
+
+    // Catalog, runners and sources are not required to dismiss the loading
+    // screen. They can be slow with large manifests, so load them in parallel
+    // and let the UI become interactive immediately.
+    api.store(0, GAMES_PAGE_SIZE)
+      .then((storeData) => {
+        if (!alive) return;
+        const items = storeData.items || [];
+        setCatalog(items);
+        setCatalogTotal(
+          Number.isFinite(storeData.total) ? storeData.total : items.length,
+        );
+        prevStatus.current = new Map(
+          items.map((item) => [item.id, item.status]),
+        );
+      })
+      .catch(() => {});
+
+    api.runners()
+      .then((runnersData) => {
+        if (alive) setRunnerConfig(runnersData || { runners: [], path: "" });
+      })
+      .catch(() => {});
+
+    api.sources()
+      .then((sourcesData) => {
+        if (!alive) return;
+        setSources(sourcesData.sources || []);
+        setSourcesPath(sourcesData.path || "");
+      })
+      .catch(() => {});
+
     return () => {
       alive = false;
     };
@@ -1374,6 +1426,19 @@ export default function App() {
       cancelled = true;
     };
   }, [games.length, gamesTotal, libraryRevision, platformFilter]);
+
+  useEffect(() => {
+    if (tab !== "catalog") return;
+    if (catalog.length === 0 || catalog.length >= catalogTotal) return;
+    if (catalogIndex < catalog.length - 6) return;
+    loadMoreCatalog();
+  }, [
+    tab,
+    catalog.length,
+    catalogTotal,
+    catalogIndex,
+    loadMoreCatalog,
+  ]);
 
   useEffect(() => {
     const id = window.setTimeout(() => setBootMinElapsed(true), 450);
@@ -1456,7 +1521,7 @@ export default function App() {
     let alive = true;
     const id = setInterval(async () => {
       try {
-        const data = await api.store();
+        const data = await api.store(0, GAMES_PAGE_SIZE);
         if (!alive) return;
         const items = data.items || [];
         const finished = items.some(
@@ -1464,7 +1529,24 @@ export default function App() {
             item.status === "installed" &&
             prevStatus.current.get(item.id) === "downloading",
         );
-        setCatalog(items);
+        setCatalog((current) => {
+          const updates = new Map(items.map((item) => [item.id, item]));
+          let changed = false;
+          const next = current.map((item) => {
+            const updated = updates.get(item.id);
+            if (!updated) return item;
+            if (
+              item.status === updated.status &&
+              item.progress === updated.progress &&
+              item.installed === updated.installed
+            ) {
+              return item;
+            }
+            changed = true;
+            return { ...item, ...updated };
+          });
+          return changed ? next : current;
+        });
         prevStatus.current = new Map(items.map((item) => [item.id, item.status]));
         if (finished) {
           await loadGames();
@@ -1780,44 +1862,44 @@ export default function App() {
     async (url) => {
       const result = await api.addSource(url);
       applySourcesResult(result);
-      await loadGames(platformFilter);
+      await Promise.all([loadGames(platformFilter), loadCatalog()]);
       showToast("Источник добавлен");
       return result;
     },
-    [applySourcesResult, loadGames, platformFilter, showToast],
+    [applySourcesResult, loadGames, loadCatalog, platformFilter, showToast],
   );
 
   const toggleSource = useCallback(
     async (id, enabled) => {
       const result = await api.toggleSource(id, enabled);
       applySourcesResult(result);
-      await loadGames(platformFilter);
+      await Promise.all([loadGames(platformFilter), loadCatalog()]);
       showToast(enabled ? "Источник включён" : "Источник выключен");
       return result;
     },
-    [applySourcesResult, loadGames, platformFilter, showToast],
+    [applySourcesResult, loadGames, loadCatalog, platformFilter, showToast],
   );
 
   const refreshSource = useCallback(
     async (id) => {
       const result = await api.refreshSource(id);
       applySourcesResult(result);
-      await loadGames(platformFilter);
+      await Promise.all([loadGames(platformFilter), loadCatalog()]);
       showToast("Источник обновлён");
       return result;
     },
-    [applySourcesResult, loadGames, platformFilter, showToast],
+    [applySourcesResult, loadGames, loadCatalog, platformFilter, showToast],
   );
 
   const removeSource = useCallback(
     async (id) => {
       const result = await api.removeSource(id);
       applySourcesResult(result);
-      await loadGames(platformFilter);
+      await Promise.all([loadGames(platformFilter), loadCatalog()]);
       showToast("Источник удалён");
       return result;
     },
-    [applySourcesResult, loadGames, platformFilter, showToast],
+    [applySourcesResult, loadGames, loadCatalog, platformFilter, showToast],
   );
 
   const addManualGame = useCallback(

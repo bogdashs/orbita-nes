@@ -31,7 +31,8 @@ export const api = {
         platform && platform !== "all" ? `&platform=${platform}` : ""
       }`,
     ),
-  store: () => request("/api/store"),
+  store: (offset = 0, limit = 60) =>
+    request(`/api/store?offset=${offset}&limit=${limit}`),
   state: () => request("/api/state"),
   settings: () => request("/api/settings"),
   saveSettings: (settings) =>

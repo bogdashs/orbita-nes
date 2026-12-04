@@ -381,7 +381,9 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
         (Method::Get, "/api/search") => {
             respond_json(request, StatusCode(200), search_payload(state, &url))
         }
-        (Method::Get, "/api/store") => respond_json(request, StatusCode(200), store_payload(state)),
+        (Method::Get, "/api/store") => {
+            respond_json(request, StatusCode(200), store_payload(state, &url))
+        }
         (Method::Get, "/api/state") => {
             let running = state.running.lock().unwrap().clone();
             respond_json(
@@ -1005,8 +1007,8 @@ fn query_param(url: &str, key: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-fn store_payload(state: &AppState) -> Value {
-    let (mut items, active) = {
+fn store_payload(state: &AppState, url: &str) -> Value {
+    let (items, active) = {
         let runtime = state.store.lock().unwrap();
         let items: Vec<Value> = store::CATALOG
             .iter()
@@ -1114,11 +1116,38 @@ fn store_payload(state: &AppState) -> Value {
         .filter(|game| seen_titles.insert(catalog_title_key(&game.title)))
         .collect();
     remote.sort_by_key(|game| game.title.to_lowercase());
-    let mut combined: Vec<Value> = remote.into_iter().map(source_store_item_json).collect();
-    combined.append(&mut items);
+
+    let builtin_count = items.len();
+    let total = builtin_count + remote.len();
+    let limit = query_param(url, "limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(60)
+        .clamp(1, 200);
+    let offset = query_param(url, "offset")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(total);
+    let end = (offset + limit).min(total);
+
+    let mut page = Vec::new();
+    if offset < builtin_count {
+        page.extend(items[offset..end.min(builtin_count)].iter().cloned());
+    }
+    let remote_start = offset.saturating_sub(builtin_count);
+    let remote_end = end.saturating_sub(builtin_count).min(remote.len());
+    if remote_end > remote_start {
+        page.extend(
+            remote[remote_start..remote_end]
+                .iter()
+                .map(|game| source_store_item_json(game)),
+        );
+    }
 
     json!({
-        "items": combined,
+        "items": page,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
         "active": active,
     })
 }

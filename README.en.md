@@ -2,9 +2,11 @@
 
 # Orbita
 
-A native NES / Dendy emulator for Linux: **Rust + SDL2 + rodio** with a separate
-React interface styled like a console game library. The project name in the menu
-is **Orbita**; the folder and binary name remain `emdendi`.
+A universal game library and launcher for Linux with a built-in NES / Dendy
+emulator: **Rust + SDL2 + rodio** with a separate React interface styled like a
+console library. NES, PS4 (via ShadPS4) and PC games (native, Wine, Proton or
+umu-run) live in one library. The project name in the menu is **Orbita**; the
+folder and binary name remain `emdendi`.
 
 ## Features
 
@@ -18,8 +20,12 @@ is **Orbita**; the folder and binary name remain `emdendi`.
 - Headless mode for tests, PNG screenshots and WAV recording.
 - **Orbita UI**: a full-screen library with covers, an animated background,
   crossfades and a carousel; a catalog of free homebrew games with downloads.
+- One NES / PS4 / PC library with platform badges and a platform filter.
+- Launch runners: the built-in NES core, ShadPS4 and a generic PC/Proton
+  profile. Paths and arguments are editable in Settings.
+- Add games manually with a title, platform, launch path and cover.
 - Search across the library and catalog, lazy cover generation and pagination
-  for large ROM collections.
+  for large ROM collections; NES metadata is cached by `mtime` + size.
 - Battery-backed `.sav` saves with autosave.
 - Keyboard, mouse and gamepad controls (DualShock 4 and other
   GameController-compatible devices).
@@ -51,17 +57,64 @@ not required to run without rebuilding the interface. If the `ui/dist` folder
 is missing, the Rust server can extract the embedded copy of the UI from the
 binary.
 
-Additional library folders:
+Additional NES library folders:
 
 ```bash
 cargo run --release -- --library --library-dir ~/Games/nes
 ```
 
-By default, `roms/`, `~/roms`, `~/ROMs`, `~/Games/nes` and
-`~/.local/share/emdendi/roms` are scanned; you can also set
+By default NES files are scanned from `roms/nes`, `roms/`, `~/roms`, `~/ROMs`,
+`~/Games/nes` and `~/.local/share/emdendi/roms`; you can also set
 `EMDENDI_ROM_PATH` with `:` as the separator. If the browser cannot be found,
 run `EMDENDI_UI_NO_BROWSER=1 cargo run --release` and open the printed local
 URL manually.
+
+## Library and platforms
+
+Orbita scans three platforms and merges them into one carousel:
+
+| Platform | Scan roots | Launch target |
+|---|---|---|
+| NES | `roms/nes`, `roms/`, `~/Games/nes`, `--library-dir` | built-in Orbita core |
+| PS4 | `roms/ps4`, `games/ps4`, `~/Games/ps4` | `eboot.bin` via ShadPS4 |
+| PC | `games/pc`, `~/Games/pc` | executable, AppImage or `.sh` |
+
+For PS4, folders containing `eboot.bin` are discovered; `TITLE` and `TITLE_ID`
+are read from `sce_sys/param.sfo`, while `sce_sys/icon0.png` / `pic1.png` are
+used as the cover and background. For PC, Orbita scans `.sh`, `.exe`,
+`.AppImage`, `AppRun` and similar launchers; a `cover.png` / `icon.png` next to
+the game is used as art.
+
+Extra roots can be set with `ORBITA_PS4_PATH` and `ORBITA_PC_PATH` (`:`
+separator). NES files with an unusual or unsupported header are not dropped:
+they appear under their filename with an `unverified` badge and are not
+launched until the format is supported.
+
+Add a game manually from Settings → Add Game or the `•••` menu → Add Game.
+Provide a title, platform, launch path and an optional cover. Entries are stored
+in `~/.config/orbita/library.json`.
+
+### Runners
+
+The runner config is created automatically:
+
+```
+~/.config/orbita/runners.json
+```
+
+Three profiles ship by default:
+
+- `nes` — built-in core; an empty path uses the current Orbita binary.
+- `ps4` — `shadps4 -g {rom} -f`.
+- `pc` — an empty path executes `{rom}` directly; for Windows games set
+  `umu-run`, `wine` or `proton` and pass `{rom}`.
+
+`{rom}` expands to the `.nes` file, `eboot.bin` or PC executable. `{dir}` and
+`{title}` are also supported. Edit the path and arguments in Settings →
+Runners / Platforms. See [`runners.example.json`](runners.example.json).
+
+While an external game is running, Orbita pauses gamepad polling and hotkeys so
+input is not duplicated; controls resume automatically when the game exits.
 
 ## Controls
 
@@ -137,12 +190,13 @@ the game appears in the library immediately. Covers are cached in
   `EMDENDI_SAVE_DIR`.
 - Autosave runs every 30 seconds and on exit.
 - The Sound and Fullscreen toggles are stored in
-  `~/.config/emdendi/settings.json` (`XDG_CONFIG_HOME` / `EMDENDI_CONFIG_DIR`
-  are honored) and restored on the next launch.
+  `~/.config/orbita/settings.json` (the old `emdendi/settings.json` is read as
+  a fallback; `XDG_CONFIG_HOME` / `ORBITA_CONFIG_DIR` are honored) and restored
+  on the next launch.
 - Save states (instant snapshots) are not implemented yet.
 
-Invalid, truncated and unsupported-mapper ROMs are automatically excluded from
-the library. Move them to quarantine without deleting:
+Invalid, truncated and unsupported NES files remain in the library with an
+`unverified` badge. They can be moved to quarantine without deleting:
 
 ```bash
 cargo run --release -- --cleanup-roms
@@ -182,8 +236,11 @@ including unofficial opcodes.
 ```
 src/
   main.rs              SDL2 game window, input, frame loop
-  ui_server.rs         local HTTP API and React window launcher
-  games.rs             ROM scanning, covers, cleanup
+  ui_server.rs         local HTTP API, React window and runner dispatch
+  config.rs            ~/.config/orbita paths and atomic JSON writes
+  library.rs           NES/PS4/PC scanner, cache, manual library
+  runners.rs           runners.json, {rom} templates and process launch
+  games.rs             NES covers and cleanup
   saves.rs             battery-save paths and storage
   store.rs             freeware catalog and downloads
   audio.rs             rodio stream and ring buffer
@@ -212,14 +269,19 @@ game window.
 - NTSC 60 Hz only; Dendy/PAL 50 Hz mode is not implemented yet.
 - No DMC channel, MMC3 or other mappers.
 - No save states; battery-backed `.sav` saves are supported.
+- PS4 games require an installed
+  [ShadPS4](https://github.com/shadps4-emu/shadPS4) and are added by their
+  `eboot.bin`; game images are not part of the project.
+- Windows games need `wine`, `proton` or `umu-run`, configured in the PC runner.
 - Exact mid-scanline effects and some blargg PPU/APU timings may differ.
 
-## ROMs
+## ROMs and game images
 
-The repository contains **no ROM files**. Local `.nes` files are excluded via
-`.gitignore`; test and homebrew files must be downloaded separately from the
-sources listed in `roms/README.md`. Commercial games are not part of the
-project and are not distributed.
+The repository contains **no ROM files, PS4 game images or game
+executables**. Local `.nes` files are excluded via `.gitignore`; test and
+homebrew files must be downloaded separately from the sources listed in
+`roms/README.md`. Commercial games are not part of the project and are not
+distributed.
 
 ## License
 

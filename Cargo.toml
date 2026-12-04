@@ -1,8 +1,8 @@
 [package]
 name = "emdendi"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Orbita — native NES/Dendy emulator for Linux with a React game library"
+description = "Orbita — NES/PS4/PC game library and launcher with a built-in NES emulator"
 license = "GPL-3.0-only"
 
 [dependencies]

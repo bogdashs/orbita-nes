@@ -1,6 +1,9 @@
 mod audio;
+mod config;
 mod games;
 mod headless;
+mod library;
+mod runners;
 mod saves;
 mod store;
 mod ui_server;
@@ -43,15 +46,17 @@ struct Args {
 
 fn print_help() {
     println!(
-        "Orbita — native NES/Dendy emulator\n\
+        "Orbita — NES/Dendy emulator and universal game library\n\
          \n\
          Usage: cargo run --release -- [OPTIONS] [ROM.nes]\n\
          Without a ROM, or with --ui / --library, the React library opens.\n\
+         NES, PS4 and PC games live in one library; launch profiles are in\n\
+         ~/.config/orbita/runners.json and Settings → Runners / Platforms.\n\
          \n\
          Options:\n\
            --ui                   open the game library and store\n\
            --library              alias for --ui\n\
-           --library-dir DIR      add a ROM directory (repeatable)\n\
+           --library-dir DIR      add an NES directory (repeatable)\n\
            --headless             run without window/audio\n\
            --frames N             frames to run in headless mode (default 300)\n\
            --screenshot PATH      save the last frame as PNG (headless)\n\
@@ -66,7 +71,7 @@ fn print_help() {
          Library controls:\n\
            Left/Right   choose game (also gamepad stick/D-pad)\n\
            Enter        launch or download (also gamepad Cross)\n\
-           Tab          switch library / store\n\
+           Tab          switch library / store / settings\n\
            F11          fullscreen\n\
            Esc          back / quit (also gamepad Circle)\n\
          \n\

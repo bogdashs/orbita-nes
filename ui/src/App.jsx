@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, coverFor } from "./api";
+import { api, backgroundFor, coverFor } from "./api";
 import orbitaLogo from "./assets/orbita-logo.jpg";
 import orbitaMark from "./assets/orbita-mark.jpg";
 import {
@@ -8,6 +8,7 @@ import {
   EllipsisIcon,
   GamepadIcon,
   PlayIcon,
+  PlusIcon,
   PowerIcon,
   RefreshIcon,
   SearchIcon,
@@ -19,8 +20,52 @@ const TABS = [
   { id: "settings", label: "Настройки" },
 ];
 
+const PLATFORM_FILTERS = [
+  { id: "all", label: "Все" },
+  { id: "nes", label: "NES" },
+  { id: "ps4", label: "PS4" },
+  { id: "pc", label: "PC" },
+];
+
+const PLATFORM_LABELS = { nes: "NES", ps4: "PS4", pc: "PC" };
+
 const CARD_STEP = 150;
 const GAMES_PAGE_SIZE = 80;
+
+function platformLabel(platform) {
+  return PLATFORM_LABELS[platform] || "NES";
+}
+
+function platformMeta(item, tab) {
+  const platform = platformLabel(item?.platform);
+  if (tab === "catalog") {
+    return [platform, item?.author, item?.genre, item?.size]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  if (item?.platform === "ps4") {
+    return [
+      "PlayStation 4",
+      item.serial || item.folder || "eboot.bin",
+      item.size,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  if (item?.platform === "pc") {
+    return ["PC", item.folder || item.file, item.size]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  return [
+    "Nintendo NES / Dendy",
+    item?.mapper,
+    item?.size,
+    item?.unverified ? "unverified" : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 
 function clamp(value, min, max) {
   return Math.min(Math.max(value, min), max);
@@ -252,7 +297,26 @@ function Ambient({ url, title }) {
   );
 }
 
-function TopBar({ tab, onTab, connected, clock, onSearch }) {
+function PlatformFilter({ value, onChange, disabled }) {
+  return (
+    <div className="platform-filter" role="group" aria-label="Фильтр платформ">
+      {PLATFORM_FILTERS.map((item) => (
+        <button
+          key={item.id}
+          type="button"
+          className={value === item.id ? "active" : ""}
+          aria-pressed={value === item.id}
+          disabled={disabled}
+          onClick={() => onChange(item.id)}
+        >
+          {item.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function TopBar({ tab, onTab, connected, clock, onSearch, platform, onPlatform, running }) {
   return (
     <header className="topbar">
       <div className="top-left">
@@ -274,6 +338,13 @@ function TopBar({ tab, onTab, connected, clock, onSearch }) {
         </nav>
       </div>
       <div className="system">
+        {tab === "games" ? (
+          <PlatformFilter
+            value={platform}
+            onChange={onPlatform}
+            disabled={!!running}
+          />
+        ) : null}
         <button
           type="button"
           className="search-button"
@@ -339,6 +410,16 @@ function Carousel({ items, selected, onSelect, onActivate, catalog = false }) {
               }}
             >
               <Art url={item.cover} title={displayTitle(item.title)} />
+              <span
+                className={`card-platform platform-${item.platform || "nes"}`}
+              >
+                {platformLabel(item.platform)}
+              </span>
+              {item.unverified ? (
+                <span className="card-unverified" title="Формат не проверен">
+                  unverified
+                </span>
+              ) : null}
               {catalog ? (
                 <span className={`card-status ${status}`}>
                   {status === "installed" ? <CheckIcon /> : null}
@@ -372,7 +453,19 @@ function Cta({ children, onClick, disabled, icon, glass = false }) {
   );
 }
 
-function Menu({ tab, item, game, onClose, onRefresh, onCatalog, onQuit }) {
+function Menu({
+  tab,
+  item,
+  game,
+  onClose,
+  onRefresh,
+  onCatalog,
+  onAdd,
+  onRemove,
+  onQuit,
+  running,
+}) {
+  const [confirmRemove, setConfirmRemove] = useState(false);
   return (
     <>
       <button
@@ -392,11 +485,14 @@ function Menu({ tab, item, game, onClose, onRefresh, onCatalog, onQuit }) {
         ) : null}
         {tab === "games" && game ? (
           <div className="menu-note">
-            <p>{displayTitle(game.title)}</p>
-            <span>
-              {game.mapper} · {game.size} · PRG {game.prg_kb}K
-              {game.chr_kb === 0 ? " · CHR RAM" : ` · CHR ${game.chr_kb}K`}
-            </span>
+            <p>
+              {displayTitle(game.title)}
+              <span className={`inline-platform platform-${game.platform || "nes"}`}>
+                {platformLabel(game.platform)}
+              </span>
+            </p>
+            <span>{platformMeta(game, "games")}</span>
+            {game.manual ? <span className="menu-manual">добавлено вручную</span> : null}
           </div>
         ) : null}
         <button type="button" className="menu-item" onClick={onRefresh}>
@@ -404,12 +500,35 @@ function Menu({ tab, item, game, onClose, onRefresh, onCatalog, onQuit }) {
           <span>{tab === "catalog" ? "Обновить каталог" : "Обновить библиотеку"}</span>
         </button>
         {tab === "games" ? (
+          <button type="button" className="menu-item" onClick={onAdd}>
+            <PlusIcon />
+            <span>Добавить игру вручную</span>
+          </button>
+        ) : null}
+        {tab === "games" ? (
           <button type="button" className="menu-item" onClick={onCatalog}>
             <DownloadIcon />
             <span>Открыть каталог</span>
           </button>
         ) : null}
-        <button type="button" className="menu-item" onClick={onQuit}>
+        {tab === "games" && game?.manual ? (
+          <button
+            type="button"
+            className="menu-item danger"
+            onClick={() => {
+              if (confirmRemove) {
+                onRemove();
+              } else {
+                setConfirmRemove(true);
+              }
+            }}
+          >
+            <span>
+              {confirmRemove ? "Точно удалить из библиотеки?" : "Удалить из библиотеки"}
+            </span>
+          </button>
+        ) : null}
+        <button type="button" className="menu-item" onClick={onQuit} disabled={!!running}>
           <PowerIcon />
           <span>Выход</span>
         </button>
@@ -492,7 +611,7 @@ function SearchOverlay({
               const item = result.item;
               const meta = catalog
                 ? [item.author, item.genre, item.size].filter(Boolean).join(" · ")
-                : [item.mapper, item.size].filter(Boolean).join(" · ");
+                : platformMeta(item, "games");
               return (
                 <button
                   key={`${catalog ? "catalog" : "game"}-${
@@ -521,67 +640,400 @@ function SearchOverlay({
   );
 }
 
-function Settings({ settings, dirs, connected, onToggle }) {
+function Toggle({ checked, label, onChange }) {
   return (
-    <section className="settings">
-      <h1>Настройки</h1>
-      <div className="settings-list">
-        <div className="setting-row">
-          <div>
-            <div className="setting-title">Звук</div>
-            <div className="setting-sub">Выключить звук эмулятора</div>
-          </div>
-          <button
-            type="button"
-            className={`toggle ${settings.mute ? "on" : ""}`}
-            role="switch"
-            aria-checked={settings.mute}
-            aria-label="Выключить звук"
-            onClick={() => onToggle("mute", !settings.mute)}
-          >
-            <span />
-          </button>
-        </div>
-        <div className="setting-row">
-          <div>
-            <div className="setting-title">Полный экран</div>
-            <div className="setting-sub">Запускать игру в полноэкранном режиме</div>
-          </div>
-          <button
-            type="button"
-            className={`toggle ${settings.fullscreen ? "on" : ""}`}
-            role="switch"
-            aria-checked={settings.fullscreen}
-            aria-label="Полный экран"
-            onClick={() => onToggle("fullscreen", !settings.fullscreen)}
-          >
-            <span />
-          </button>
-        </div>
-        <div className="setting-row">
-          <div>
-            <div className="setting-title">Геймпад</div>
-            <div className="setting-sub">
-              {connected ? "Подключён" : "Не подключён"}
-            </div>
-          </div>
-        </div>
-        <div className="setting-row">
-          <div>
-            <div className="setting-title">Папки ROM</div>
-            <div className="setting-sub ellipsis">
-              {dirs.length ? dirs.join("  ·  ") : "roms/"}
-            </div>
-          </div>
-        </div>
-        <div className="setting-row">
-          <div>
-            <div className="setting-title">Версия</div>
-            <div className="setting-sub">Orbita 0.1.0 · NES / Dendy</div>
-          </div>
+    <button
+      type="button"
+      className={`toggle ${checked ? "on" : ""}`}
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      onClick={() => onChange(!checked)}
+    >
+      <span />
+    </button>
+  );
+}
+
+function RunnerSettings({ runnerConfig, onSave, showToast }) {
+  const [drafts, setDrafts] = useState([]);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setDrafts(
+      (runnerConfig?.runners || []).map((runner) => ({
+        ...runner,
+        argsText: (runner.args || []).join("\n"),
+      })),
+    );
+  }, [runnerConfig]);
+
+  const update = (index, key, value) => {
+    setDrafts((current) =>
+      current.map((runner, runnerIndex) =>
+        runnerIndex === index ? { ...runner, [key]: value } : runner,
+      ),
+    );
+  };
+
+  const save = async () => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const payload = drafts.map((runner) => ({
+        id: runner.id,
+        label: runner.label,
+        platform: runner.platform,
+        path: runner.path,
+        args: runner.argsText
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean),
+        builtin: !!runner.builtin,
+        enabled: runner.enabled !== false,
+        description: runner.description,
+      }));
+      await onSave(payload);
+      showToast("Раннеры сохранены");
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="runners-pane">
+      <div className="settings-section-head">
+        <div>
+          <h2>Раннеры / Платформы</h2>
+          <p>
+            Путь к бинарнику и аргументы запуска. В аргументах используй{" "}
+            <code>{"{rom}"}</code> — он заменится на ROM, eboot.bin или
+            исполняемый файл.
+          </p>
         </div>
       </div>
+      <div className="runner-list">
+        {drafts.map((runner, index) => (
+          <article className="runner-card" key={runner.id}>
+            <header className="runner-head">
+              <div>
+                <div className="runner-title">
+                  <span>{runner.label}</span>
+                  <span
+                    className={`platform-badge platform-${runner.platform}`}
+                  >
+                    {platformLabel(runner.platform)}
+                  </span>
+                </div>
+                <p>{runner.description}</p>
+              </div>
+              <span
+                className={`runner-state ${
+                  runner.available ? "is-ready" : "is-missing"
+                }`}
+              >
+                <i />
+                {runner.available ? "доступен" : "не найден"}
+              </span>
+            </header>
+            <label className="runner-field">
+              <span>Путь к бинарнику</span>
+              <input
+                type="text"
+                value={runner.path}
+                spellCheck="false"
+                placeholder={
+                  runner.builtin
+                    ? "встроенное ядро Orbita"
+                    : runner.platform === "pc"
+                      ? "пусто = запускать {rom} напрямую"
+                      : "/usr/bin/shadps4"
+                }
+                onChange={(event) =>
+                  update(index, "path", event.target.value)
+                }
+              />
+            </label>
+            <label className="runner-field">
+              <span>Аргументы · по одному на строку</span>
+              <textarea
+                rows={3}
+                value={runner.argsText}
+                spellCheck="false"
+                placeholder={"{rom}"}
+                onChange={(event) =>
+                  update(index, "argsText", event.target.value)
+                }
+              />
+            </label>
+            {runner.builtin ? (
+              <p className="runner-hint">
+                Пустой путь использует текущий бинарник Orbita. Внутренние
+                флаги масштаба и fullscreen добавляются автоматически.
+              </p>
+            ) : null}
+          </article>
+        ))}
+      </div>
+      <div className="runner-actions">
+        <span className="runner-config-path">
+          {runnerConfig?.path || "~/.config/orbita/runners.json"}
+        </span>
+        <button
+          type="button"
+          className="cta"
+          onClick={save}
+          disabled={saving}
+        >
+          {saving ? "Сохраняем…" : "Сохранить раннеры"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function Settings({
+  settings,
+  dirs,
+  platformDirs,
+  connected,
+  onToggle,
+  runnerConfig,
+  onSaveRunners,
+  onAddGame,
+  showToast,
+}) {
+  const [section, setSection] = useState("general");
+  return (
+    <section className="settings">
+      <div className="settings-head">
+        <h1>Настройки</h1>
+        <div className="settings-tabs" role="tablist" aria-label="Разделы настроек">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={section === "general"}
+            className={section === "general" ? "active" : ""}
+            onClick={() => setSection("general")}
+          >
+            Общие
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={section === "runners"}
+            className={section === "runners" ? "active" : ""}
+            onClick={() => setSection("runners")}
+          >
+            Раннеры / Платформы
+          </button>
+        </div>
+      </div>
+      <div className="settings-scroll">
+        {section === "general" ? (
+          <div className="settings-list">
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">Звук</div>
+                <div className="setting-sub">Выключить звук эмулятора</div>
+              </div>
+              <Toggle
+                checked={settings.mute}
+                label="Выключить звук"
+                onChange={(value) => onToggle("mute", value)}
+              />
+            </div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">Полный экран</div>
+                <div className="setting-sub">
+                  Запускать игру в полноэкранном режиме
+                </div>
+              </div>
+              <Toggle
+                checked={settings.fullscreen}
+                label="Полный экран"
+                onChange={(value) => onToggle("fullscreen", value)}
+              />
+            </div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">Геймпад</div>
+                <div className="setting-sub">
+                  {connected ? "Подключён" : "Не подключён"}
+                </div>
+              </div>
+            </div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">Добавить игру вручную</div>
+                <div className="setting-sub">
+                  NES-файл, папка PS4 с eboot.bin или PC-исполняемый файл
+                </div>
+              </div>
+              <button type="button" className="glass-button" onClick={onAddGame}>
+                <PlusIcon />
+                <span>Добавить</span>
+              </button>
+            </div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">Папки NES</div>
+                <div className="setting-sub ellipsis">
+                  {dirs.length ? dirs.join("  ·  ") : "roms/nes  ·  roms/"}
+                </div>
+              </div>
+            </div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">Папки PS4</div>
+                <div className="setting-sub ellipsis">
+                  {(platformDirs?.ps4 || []).join("  ·  ") || "roms/ps4"}
+                </div>
+              </div>
+            </div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">Папки PC</div>
+                <div className="setting-sub ellipsis">
+                  {(platformDirs?.pc || []).join("  ·  ") || "games/pc"}
+                </div>
+              </div>
+            </div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">Версия</div>
+                <div className="setting-sub">
+                  Orbita 0.2.0 · NES · PS4 · PC
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <RunnerSettings
+            runnerConfig={runnerConfig}
+            onSave={onSaveRunners}
+            showToast={showToast}
+          />
+        )}
+      </div>
     </section>
+  );
+}
+
+function AddGameModal({ onClose, onSubmit }) {
+  const [title, setTitle] = useState("");
+  const [platform, setPlatform] = useState("pc");
+  const [path, setPath] = useState("");
+  const [cover, setCover] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const submit = async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onSubmit({
+        title,
+        platform,
+        path,
+        cover: cover.trim() || null,
+      });
+    } catch (submitError) {
+      setError(submitError.message);
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className="modal-scrim"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <form className="add-modal" onSubmit={submit} role="dialog" aria-modal="true">
+        <div className="modal-head">
+          <div>
+            <h2>Добавить игру</h2>
+            <p>Название, платформа и путь к файлу запуска.</p>
+          </div>
+          <button
+            type="button"
+            className="modal-close"
+            aria-label="Закрыть"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </div>
+        <label className="modal-field">
+          <span>Название</span>
+          <input
+            type="text"
+            value={title}
+            autoFocus
+            placeholder="Например, Hollow Knight"
+            onChange={(event) => setTitle(event.target.value)}
+          />
+        </label>
+        <label className="modal-field">
+          <span>Платформа</span>
+          <select
+            value={platform}
+            onChange={(event) => setPlatform(event.target.value)}
+          >
+            <option value="pc">PC · Linux / Wine / Proton</option>
+            <option value="ps4">PS4 · ShadPS4</option>
+            <option value="nes">NES · Orbita Core</option>
+          </select>
+        </label>
+        <label className="modal-field">
+          <span>Путь к файлу запуска</span>
+          <input
+            type="text"
+            value={path}
+            spellCheck="false"
+            placeholder={
+              platform === "ps4"
+                ? "/games/ps4/Game/eboot.bin или папка игры"
+                : platform === "pc"
+                  ? "/games/pc/Game/start.sh"
+                  : "/roms/nes/game.nes"
+            }
+            onChange={(event) => setPath(event.target.value)}
+          />
+        </label>
+        <label className="modal-field">
+          <span>Обложка · необязательно</span>
+          <input
+            type="text"
+            value={cover}
+            spellCheck="false"
+            placeholder="/games/pc/Game/cover.png"
+            onChange={(event) => setCover(event.target.value)}
+          />
+        </label>
+        <p className="modal-hint">
+          Для PS4 можно указать папку игры — Orbita найдёт eboot.bin,
+          icon0.png и pic1.png. Для PC подойдёт исполняемый файл, AppImage
+          или .sh.
+        </p>
+        {error ? <p className="modal-error">{error}</p> : null}
+        <div className="modal-actions">
+          <button type="button" className="ghost-button" onClick={onClose}>
+            Отмена
+          </button>
+          <button type="submit" className="cta" disabled={busy}>
+            {busy ? "Добавляем…" : "Добавить"}
+          </button>
+        </div>
+      </form>
+    </div>
   );
 }
 
@@ -592,15 +1044,20 @@ export default function App() {
   const [libraryRevision, setLibraryRevision] = useState(0);
   const [catalog, setCatalog] = useState([]);
   const [dirs, setDirs] = useState([]);
+  const [platformDirs, setPlatformDirs] = useState({});
+  const [platformFilter, setPlatformFilter] = useState("all");
+  const [runnerConfig, setRunnerConfig] = useState({ runners: [], path: "" });
   const [gameIndex, setGameIndex] = useState(0);
   const [catalogIndex, setCatalogIndex] = useState(0);
   const [settings, setSettings] = useState({ mute: false, fullscreen: false });
   const [running, setRunning] = useState(null);
+  const [runningPlatform, setRunningPlatform] = useState(null);
   const [bootPhase, setBootPhase] = useState("loading");
   const [bootMinElapsed, setBootMinElapsed] = useState(false);
   const [bootDataReady, setBootDataReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   const [toast, setToast] = useState(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -614,7 +1071,12 @@ export default function App() {
   const libraryGeneration = useRef(0);
 
   const displayGames = useMemo(
-    () => games.map((game) => ({ ...game, cover: coverFor(game) })),
+    () =>
+      games.map((game) => ({
+        ...game,
+        cover: coverFor(game),
+        background: backgroundFor(game),
+      })),
     [games],
   );
   const selectedGame = displayGames[gameIndex] || null;
@@ -638,7 +1100,9 @@ export default function App() {
   const selectedItem = displayCatalog[catalogIndex] || null;
   const activeItem = tab === "catalog" ? selectedItem : selectedGame;
   const ambientUrl =
-    tab === "catalog" ? selectedItem?.cover : selectedGame?.cover;
+    tab === "catalog"
+      ? selectedItem?.cover
+      : selectedGame?.background || selectedGame?.cover;
   const ambientTitle = displayTitle(activeItem?.title) || "Orbita";
   const searchScope = tab === "catalog" ? "catalog" : "games";
 
@@ -685,47 +1149,56 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 3400);
   }, []);
 
-  const loadGames = useCallback(async () => {
-    const generation = ++libraryGeneration.current;
-    const data = await api.games(0, GAMES_PAGE_SIZE);
-    if (generation !== libraryGeneration.current) return data;
-    const items = data.games || [];
-    setGames(items);
-    setGamesTotal(
-      Number.isFinite(data.total) ? data.total : items.length,
-    );
-    setDirs(data.dirs || []);
-    setGameIndex((index) => clamp(index, 0, Math.max(0, items.length - 1)));
-    setLibraryRevision((value) => value + 1);
-    return data;
-  }, []);
+  const loadGames = useCallback(
+    async (platform = platformFilter) => {
+      const generation = ++libraryGeneration.current;
+      const data = await api.games(0, GAMES_PAGE_SIZE, platform);
+      if (generation !== libraryGeneration.current) return data;
+      const items = data.games || [];
+      setGames(items);
+      setGamesTotal(
+        Number.isFinite(data.total) ? data.total : items.length,
+      );
+      setDirs(data.dirs || []);
+      if (data.library_dirs) setPlatformDirs(data.library_dirs);
+      setGameIndex(0);
+      setLibraryRevision((value) => value + 1);
+      return data;
+    },
+    [platformFilter],
+  );
 
-  const refreshGameAt = useCallback(async (index) => {
-    if (index < 0) return;
-    const data = await api.games(index, 1);
-    const game = (data.games || [])[0];
-    if (!game) return;
-    setGamesTotal((value) =>
-      Number.isFinite(data.total) ? data.total : value,
-    );
-    setGames((current) => {
-      const existing = current.findIndex((entry) => entry.id === game.id);
-      if (existing >= 0) {
-        const previous = current[existing];
-        if (
-          previous.cover === game.cover &&
-          previous.cover_http === game.cover_http
-        ) {
-          return current;
+  const refreshGameAt = useCallback(
+    async (index) => {
+      if (index < 0) return;
+      const data = await api.games(index, 1, platformFilter);
+      const game = (data.games || [])[0];
+      if (!game) return;
+      setGamesTotal((value) =>
+        Number.isFinite(data.total) ? data.total : value,
+      );
+      setGames((current) => {
+        const existing = current.findIndex((entry) => entry.id === game.id);
+        if (existing >= 0) {
+          const previous = current[existing];
+          if (
+            previous.cover === game.cover &&
+            previous.cover_http === game.cover_http &&
+            previous.background === game.background &&
+            previous.background_http === game.background_http
+          ) {
+            return current;
+          }
+          const next = current.slice();
+          next[existing] = { ...previous, ...game };
+          return next;
         }
-        const next = current.slice();
-        next[existing] = { ...previous, ...game };
-        return next;
-      }
-      if (index === current.length) return [...current, game];
-      return current;
-    });
-  }, []);
+        if (index === current.length) return [...current, game];
+        return current;
+      });
+    },
+    [platformFilter],
+  );
 
   const loadCatalog = useCallback(async () => {
     const data = await api.store();
@@ -743,12 +1216,13 @@ export default function App() {
     const generation = ++libraryGeneration.current;
     (async () => {
       try {
-        const [gamesData, storeData, settingsData, stateData] =
+        const [gamesData, storeData, settingsData, stateData, runnersData] =
           await Promise.all([
-            api.games(0, GAMES_PAGE_SIZE),
+            api.games(0, GAMES_PAGE_SIZE, "all"),
             api.store(),
             api.settings(),
             api.state(),
+            api.runners(),
           ]);
         if (!alive || generation !== libraryGeneration.current) return;
         const items = gamesData.games || [];
@@ -757,9 +1231,12 @@ export default function App() {
           Number.isFinite(gamesData.total) ? gamesData.total : items.length,
         );
         setDirs(gamesData.dirs || []);
+        if (gamesData.library_dirs) setPlatformDirs(gamesData.library_dirs);
         setCatalog(storeData.items || []);
         setSettings(settingsData);
+        setRunnerConfig(runnersData || { runners: [], path: "" });
         setRunning(stateData.running ? stateData.title : null);
+        setRunningPlatform(stateData.platform || null);
         prevRunning.current = !!stateData.running;
         prevStatus.current = new Map(
           (storeData.items || []).map((item) => [item.id, item.status]),
@@ -782,12 +1259,13 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const data = await api.games(offset, GAMES_PAGE_SIZE);
+        const data = await api.games(offset, GAMES_PAGE_SIZE, platformFilter);
         if (cancelled || generation !== libraryGeneration.current) return;
         setGamesTotal((value) =>
           Number.isFinite(data.total) ? data.total : value,
         );
         if (data.dirs?.length) setDirs(data.dirs);
+        if (data.library_dirs) setPlatformDirs(data.library_dirs);
         setGames((current) => {
           if (current.length !== offset) return current;
           const seen = new Set(current.map((game) => game.id));
@@ -803,7 +1281,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [games.length, gamesTotal, libraryRevision]);
+  }, [games.length, gamesTotal, libraryRevision, platformFilter]);
 
   useEffect(() => {
     const id = window.setTimeout(() => setBootMinElapsed(true), 450);
@@ -834,20 +1312,33 @@ export default function App() {
   const coverTarget =
     tab === "catalog"
       ? selectedItem?.game_id
-        ? { id: selectedItem.game_id, cover: selectedItem.cover }
+        ? {
+            id: selectedItem.game_id,
+            cover: selectedItem.cover,
+            platform: "nes",
+          }
         : null
       : selectedGame
-        ? { id: selectedGame.id, cover: selectedGame.cover }
+        ? {
+            id: selectedGame.id,
+            cover: selectedGame.cover,
+            platform: selectedGame.platform,
+            unverified: selectedGame.unverified,
+          }
         : null;
-  const coverMissing = !!coverTarget && !coverTarget.cover;
+  const coverMissing =
+    !!coverTarget &&
+    !coverTarget.cover &&
+    coverTarget.platform === "nes" &&
+    !coverTarget.unverified;
   const coverGameIndex = coverTarget
     ? displayGames.findIndex((game) => game.id === coverTarget.id)
     : -1;
 
   useEffect(() => {
-    if (!coverTarget || coverTarget.cover) return;
+    if (!coverMissing || !coverTarget) return;
     api.requestCover(coverTarget.id).catch(() => {});
-  }, [coverTarget?.id, coverTarget?.cover]);
+  }, [coverMissing, coverTarget?.id]);
 
   useEffect(() => {
     if (!coverMissing || coverGameIndex < 0) return undefined;
@@ -896,21 +1387,30 @@ export default function App() {
   }, [downloading, loadGames, showToast]);
 
   useEffect(() => {
-    const id = setInterval(async () => {
+    let alive = true;
+    const tick = async () => {
       try {
         const state = await api.state();
+        if (!alive) return;
         setRunning(state.running ? state.title : null);
+        setRunningPlatform(state.platform || null);
         if (prevRunning.current && !state.running) {
-          await loadGames();
+          window.focus();
+          await loadGames(platformFilter);
           showToast("Игра завершена");
         }
         prevRunning.current = !!state.running;
       } catch {
         /* ignore transient errors */
       }
-    }, 1200);
-    return () => clearInterval(id);
-  }, [loadGames, showToast]);
+    };
+    tick();
+    const id = setInterval(tick, running ? 700 : 1400);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, [running, platformFilter, loadGames, showToast]);
 
   const moveSelection = useCallback(
     (delta) => {
@@ -997,6 +1497,10 @@ export default function App() {
   const launch = useCallback(
     async (game) => {
       if (!game || busy) return;
+      if (game.unverified) {
+        showToast("Игра помечена unverified и пока не запускается");
+        return;
+      }
       if (running) {
         showToast("Игра уже запущена");
         return;
@@ -1005,8 +1509,13 @@ export default function App() {
       try {
         const result = await api.launch(game);
         setRunning(result.title || game.title);
+        setRunningPlatform(result.platform || game.platform || null);
         prevRunning.current = true;
-        showToast(`Запускаем ${displayTitle(game.title)}`);
+        showToast(
+          `Запускаем ${displayTitle(game.title)} · ${platformLabel(
+            result.platform || game.platform,
+          )}`,
+        );
       } catch (error) {
         showToast(error.message);
       } finally {
@@ -1041,7 +1550,7 @@ export default function App() {
   );
 
   const confirm = useCallback(() => {
-    if (menuOpen) return;
+    if (menuOpen || addOpen || running) return;
     if (tab === "games") {
       launch(selectedGame);
       return;
@@ -1052,6 +1561,7 @@ export default function App() {
           launch({
             id: selectedItem.game_id,
             file: selectedItem.file,
+            platform: selectedItem.platform || "nes",
             title: selectedItem.title,
           });
         } else {
@@ -1063,6 +1573,8 @@ export default function App() {
     }
   }, [
     menuOpen,
+    addOpen,
+    running,
     tab,
     selectedGame,
     selectedItem,
@@ -1072,11 +1584,19 @@ export default function App() {
   ]);
 
   const quit = useCallback(() => {
+    if (running) {
+      showToast("Сначала закрой запущенную игру");
+      return;
+    }
     api.quit();
     window.setTimeout(() => window.close(), 120);
-  }, []);
+  }, [running, showToast]);
 
   const back = useCallback(() => {
+    if (addOpen) {
+      setAddOpen(false);
+      return;
+    }
     if (menuOpen) {
       setMenuOpen(false);
       return;
@@ -1086,7 +1606,7 @@ export default function App() {
       return;
     }
     quit();
-  }, [menuOpen, tab, quit]);
+  }, [addOpen, menuOpen, tab, quit]);
 
   const toggleSetting = useCallback(
     async (key, value) => {
@@ -1101,55 +1621,127 @@ export default function App() {
     [settings, showToast],
   );
 
-  const connected = useGamepad({
-    onPrev: () => {
-      if (!menuOpen && !searchOpen) moveSelection(-1);
-    },
-    onNext: () => {
-      if (!menuOpen && !searchOpen) moveSelection(1);
-    },
-    onTabPrev: () => {
-      if (!searchOpen) cycleTab(-1);
-    },
-    onTabNext: () => {
-      if (!searchOpen) cycleTab(1);
-    },
-    onConfirm: () => {
-      if (searchOpen) {
-        selectSearchResult();
-      } else {
-        confirm();
+  const changePlatform = useCallback(
+    async (value) => {
+      if (value === platformFilter || running) return;
+      setPlatformFilter(value);
+      setGames([]);
+      setGamesTotal(0);
+      setGameIndex(0);
+      try {
+        await loadGames(value);
+      } catch (error) {
+        showToast(error.message);
       }
     },
-    onBack: () => {
-      if (searchOpen) {
-        closeSearch();
-      } else {
-        back();
-      }
+    [platformFilter, running, loadGames, showToast],
+  );
+
+  const saveRunners = useCallback(async (nextRunners) => {
+    const result = await api.saveRunners(nextRunners);
+    setRunnerConfig({
+      runners: result.runners || [],
+      path: result.path || "",
+    });
+    return result;
+  }, []);
+
+  const addManualGame = useCallback(
+    async (game) => {
+      const result = await api.addGame(game);
+      const added = result.game;
+      const platform = added?.platform || game.platform;
+      setAddOpen(false);
+      setPlatformFilter(platform);
+      const data = await loadGames(platform);
+      const index = (data.games || []).findIndex(
+        (entry) => entry.id === added?.id,
+      );
+      if (index >= 0) setGameIndex(index);
+      setTab("games");
+      showToast("Игра добавлена в библиотеку");
     },
-    onMenu: () => {
-      if (!searchOpen) setMenuOpen((value) => !value);
+    [loadGames, showToast],
+  );
+
+  const removeManualGame = useCallback(async () => {
+    if (!selectedGame?.manual) return;
+    setMenuOpen(false);
+    try {
+      await api.removeGame(selectedGame.id);
+      await loadGames(platformFilter);
+      showToast("Удалено из библиотеки");
+    } catch (error) {
+      showToast(error.message);
+    }
+  }, [selectedGame, platformFilter, loadGames, showToast]);
+
+  const connected = useGamepad(
+    {
+      onPrev: () => {
+        if (!menuOpen && !searchOpen && !addOpen) moveSelection(-1);
+      },
+      onNext: () => {
+        if (!menuOpen && !searchOpen && !addOpen) moveSelection(1);
+      },
+      onTabPrev: () => {
+        if (!searchOpen && !addOpen) cycleTab(-1);
+      },
+      onTabNext: () => {
+        if (!searchOpen && !addOpen) cycleTab(1);
+      },
+      onConfirm: () => {
+        if (searchOpen) {
+          selectSearchResult();
+        } else if (!addOpen) {
+          confirm();
+        }
+      },
+      onBack: () => {
+        if (addOpen) {
+          setAddOpen(false);
+        } else if (searchOpen) {
+          closeSearch();
+        } else {
+          back();
+        }
+      },
+      onMenu: () => {
+        if (!searchOpen && !addOpen) setMenuOpen((value) => !value);
+      },
+      onSearch: () => {
+        if (!addOpen) toggleSearch();
+      },
+      onUp: () => {
+        if (addOpen) return;
+        if (searchOpen) {
+          moveSearchIndex(-1);
+        } else if (!menuOpen) {
+          cycleTab(-1);
+        }
+      },
+      onDown: () => {
+        if (addOpen) return;
+        if (searchOpen) {
+          moveSearchIndex(1);
+        } else if (!menuOpen) {
+          cycleTab(1);
+        }
+      },
     },
-    onSearch: toggleSearch,
-    onUp: () => {
-      if (searchOpen) {
-        moveSearchIndex(-1);
-      } else if (!menuOpen) {
-        cycleTab(-1);
-      }
-    },
-    onDown: () => {
-      if (searchOpen) {
-        moveSearchIndex(1);
-      } else if (!menuOpen) {
-        cycleTab(1);
-      }
-    },
-  }, padEnabled);
+    padEnabled && !running,
+  );
 
   useEffect(() => {
     const onKey = (event) => {
+      if (running) return;
+      if (addOpen) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          setAddOpen(false);
+        }
+        return;
+      }
       const target = event.target;
       const editable =
         target instanceof HTMLElement &&
@@ -1206,6 +1798,8 @@ export default function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [
+    running,
+    addOpen,
     tab,
     menuOpen,
     searchOpen,
@@ -1251,6 +1845,7 @@ export default function App() {
             launch({
               id: selectedItem.game_id,
               file: selectedItem.file,
+              platform: selectedItem.platform || "nes",
               title: selectedItem.title,
             });
           } else {
@@ -1284,14 +1879,22 @@ export default function App() {
         connected={connected}
         clock={clock}
         onSearch={openSearch}
+        platform={platformFilter}
+        onPlatform={changePlatform}
+        running={running}
       />
 
       {tab === "settings" ? (
         <Settings
           settings={settings}
           dirs={dirs}
+          platformDirs={platformDirs}
           connected={connected}
           onToggle={toggleSetting}
+          runnerConfig={runnerConfig}
+          onSaveRunners={saveRunners}
+          onAddGame={() => setAddOpen(true)}
+          showToast={showToast}
         />
       ) : (
         <>
@@ -1306,20 +1909,34 @@ export default function App() {
           <section className="hero" key={`${tab}-${activeItem?.id || "empty"}`}>
             {activeItem ? (
               <>
+                <div className="hero-platforms">
+                  <span
+                    className={`platform-badge platform-${activeItem.platform || "nes"}`}
+                  >
+                    {platformLabel(activeItem.platform)}
+                  </span>
+                  {activeItem.unverified ? (
+                    <span className="platform-warning">unverified</span>
+                  ) : null}
+                </div>
                 <h1>{displayTitle(activeItem.title)}</h1>
-                <p className="meta">
-                  {tab === "games"
-                    ? `Nintendo NES / Dendy · ${activeItem.mapper} · ${activeItem.size}`
-                    : `${activeItem.author} · ${activeItem.genre} · ${activeItem.size}`}
-                </p>
+                <p className="meta">{platformMeta(activeItem, tab)}</p>
                 <div className="actions">
                   {tab === "games" ? (
                     <Cta
                       onClick={() => launch(selectedGame)}
-                      disabled={!!running || busy}
+                      disabled={!!running || busy || !!selectedGame?.unverified}
                       icon={<PlayIcon />}
                     >
-                      {running ? "Игра запущена" : "Играть"}
+                      {selectedGame?.unverified
+                        ? "Не поддерживается"
+                        : running
+                          ? `Игра запущена${
+                              runningPlatform
+                                ? ` · ${platformLabel(runningPlatform)}`
+                                : ""
+                            }`
+                          : "Играть"}
                     </Cta>
                   ) : catalogAction ? (
                     <Cta
@@ -1347,10 +1964,20 @@ export default function App() {
               </>
             ) : (
               <>
-                <h1>Игр пока нет</h1>
-                <p className="meta">Положи .nes в roms/ или укажи --library-dir</p>
+                <h1>
+                  {platformFilter === "all"
+                    ? "Игр пока нет"
+                    : `Нет игр · ${platformLabel(platformFilter)}`}
+                </h1>
+                <p className="meta">
+                  NES: roms/nes · PS4: roms/ps4 · PC: games/pc — или добавь
+                  игру вручную
+                </p>
                 <div className="actions">
-                  <Cta onClick={refresh} icon={<RefreshIcon />}>
+                  <Cta onClick={() => setAddOpen(true)} icon={<PlusIcon />}>
+                    Добавить игру
+                  </Cta>
+                  <Cta glass onClick={refresh} icon={<RefreshIcon />}>
                     Обновить
                   </Cta>
                 </div>
@@ -1365,13 +1992,26 @@ export default function App() {
           tab={tab}
           item={selectedItem}
           game={selectedGame}
+          running={running}
           onClose={() => setMenuOpen(false)}
           onRefresh={refresh}
+          onAdd={() => {
+            setMenuOpen(false);
+            setAddOpen(true);
+          }}
+          onRemove={removeManualGame}
           onCatalog={() => {
             setTab("catalog");
             setMenuOpen(false);
           }}
           onQuit={quit}
+        />
+      ) : null}
+
+      {addOpen ? (
+        <AddGameModal
+          onClose={() => setAddOpen(false)}
+          onSubmit={addManualGame}
         />
       ) : null}
 

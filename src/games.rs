@@ -25,7 +25,7 @@ pub struct GameInfo {
 }
 
 pub fn default_dirs() -> Vec<PathBuf> {
-    let mut dirs = vec![PathBuf::from("roms")];
+    let mut dirs = vec![PathBuf::from("roms/nes"), PathBuf::from("roms")];
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         for rel in ["roms", "ROMs", "Games/nes", ".local/share/emdendi/roms"] {
             dirs.push(home.join(rel));
@@ -46,6 +46,7 @@ pub fn default_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[allow(dead_code)]
 pub fn scan(dirs: &[PathBuf]) -> Vec<GameInfo> {
     let mut files = Vec::new();
     for dir in dirs {
@@ -170,7 +171,7 @@ pub fn mapper_name(mapper: u16) -> &'static str {
     }
 }
 
-fn prettify_title(stem: &str) -> String {
+pub fn prettify_title(stem: &str) -> String {
     let known = match stem {
         "Alter_Ego" => "Alter Ego",
         "SolarWars" => "Solar Wars 2001",
@@ -194,13 +195,22 @@ fn prettify_title(stem: &str) -> String {
     }
     let mut spaced = String::new();
     let mut prev_lower = false;
-    for ch in stem.chars() {
+    let chars: Vec<char> = stem.chars().collect();
+    for (index, ch) in chars.iter().copied().enumerate() {
         if ch == '_' || ch == '-' {
             spaced.push(' ');
             prev_lower = false;
         } else {
-            if ch.is_uppercase() && prev_lower {
-                spaced.push(' ');
+            if ch.is_uppercase() {
+                let acronym_boundary = index > 0
+                    && chars[index - 1].is_uppercase()
+                    && chars
+                        .get(index + 1)
+                        .map(|next| next.is_lowercase())
+                        .unwrap_or(false);
+                if (prev_lower || acronym_boundary) && !spaced.ends_with(' ') {
+                    spaced.push(' ');
+                }
             }
             spaced.push(ch);
             prev_lower = ch.is_lowercase();
@@ -460,5 +470,18 @@ fn move_to_quarantine(path: &Path) -> Result<PathBuf> {
             fs::remove_file(path)?;
             Ok(target)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prettify_title;
+
+    #[test]
+    fn titles_keep_acronyms_readable() {
+        assert_eq!(prettify_title("MyPCGame"), "My PC Game");
+        assert_eq!(prettify_title("NESGame"), "NES Game");
+        assert_eq!(prettify_title("SuperTiltBro"), "Super Tilt Bro");
+        assert_eq!(prettify_title("10-Yard_Fight"), "10 Yard Fight");
     }
 }

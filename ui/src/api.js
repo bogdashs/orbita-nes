@@ -25,8 +25,12 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  games: (offset = 0, limit = 80) =>
-    request(`/api/games?offset=${offset}&limit=${limit}`),
+  games: (offset = 0, limit = 80, platform = "all") =>
+    request(
+      `/api/games?offset=${offset}&limit=${limit}${
+        platform && platform !== "all" ? `&platform=${platform}` : ""
+      }`,
+    ),
   store: () => request("/api/store"),
   state: () => request("/api/state"),
   settings: () => request("/api/settings"),
@@ -35,12 +39,29 @@ export const api = {
       method: "POST",
       body: JSON.stringify(settings),
     }),
+  runners: () => request("/api/runners"),
+  saveRunners: (runners) =>
+    request("/api/runners", {
+      method: "POST",
+      body: JSON.stringify({ runners }),
+    }),
+  addGame: (game) =>
+    request("/api/library/add", {
+      method: "POST",
+      body: JSON.stringify(game),
+    }),
+  removeGame: (id) =>
+    request("/api/library/remove", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
   launch: (game) =>
     request("/api/launch", {
       method: "POST",
       body: JSON.stringify({
         id: game?.id,
         file: game?.file,
+        platform: game?.platform,
       }),
     }),
   download: (id) =>
@@ -68,4 +89,10 @@ export const IS_FILE_PAGE = window.location.protocol === "file:";
 export function coverFor(item) {
   if (!item) return null;
   return IS_FILE_PAGE ? item.cover : item.cover_http || item.cover;
+}
+
+export function backgroundFor(item) {
+  if (!item) return null;
+  if (IS_FILE_PAGE) return item.background || item.cover;
+  return item.background_http || item.background || item.cover_http || item.cover;
 }

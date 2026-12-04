@@ -17,6 +17,8 @@ use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::games;
+use crate::library;
+use crate::runners;
 use crate::store::{self, DownloadMsg};
 
 #[derive(RustEmbed)]
@@ -44,14 +46,21 @@ struct PersistedSettings {
     fullscreen: bool,
 }
 
+#[derive(Clone)]
+struct RunningGame {
+    title: String,
+    platform: library::Platform,
+}
+
 struct AppState {
     dirs: Vec<PathBuf>,
     scale: u32,
     fullscreen: Mutex<bool>,
     mute: Mutex<bool>,
     store: Mutex<StoreRuntime>,
-    running: Mutex<Option<String>>,
-    games: Mutex<Vec<games::GameInfo>>,
+    running: Mutex<Option<RunningGame>>,
+    games: Mutex<Vec<library::GameInfo>>,
+    runners: Mutex<runners::RunnerConfig>,
     cover_queue: Mutex<HashSet<String>>,
     cover_tx: Sender<games::GameInfo>,
     quit: AtomicBool,
@@ -72,8 +81,10 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
             }
         })
         .collect();
-    let initial_games = games::scan(dirs);
-    eprintln!("ui: {} supported games", initial_games.len());
+    let runner_config = runners::load();
+    eprintln!("ui: runners config {}", runners::config_path().display());
+    let initial_games = library::scan(dirs);
+    eprintln!("ui: {} games in library", initial_games.len());
     let (cover_tx, cover_rx) = mpsc::channel::<games::GameInfo>();
     let state = Arc::new(AppState {
         dirs: dirs.to_vec(),
@@ -86,6 +97,7 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
         }),
         running: Mutex::new(None),
         games: Mutex::new(initial_games),
+        runners: Mutex::new(runner_config),
         cover_queue: Mutex::new(HashSet::new()),
         cover_tx,
         quit: AtomicBool::new(false),
@@ -110,6 +122,7 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
             .lock()
             .unwrap()
             .iter()
+            .filter(|game| game.platform == library::Platform::Nes && !game.unverified)
             .take(4)
             .map(|game| game.id.clone())
             .collect();
@@ -196,21 +209,29 @@ fn enqueue_cover(state: &Arc<AppState>, id: &str) {
     let Some(info) = info else {
         return;
     };
-    if games::cover_cache_path(&info).exists() {
+    let Some(nes) = info.to_nes_info() else {
+        return;
+    };
+    if games::cover_cache_path(&nes).exists() {
         return;
     }
     let mut queue = state.cover_queue.lock().unwrap();
     if queue.insert(id.to_string()) {
-        let _ = state.cover_tx.send(info);
+        let _ = state.cover_tx.send(nes);
     }
 }
 
 fn rescan_games(state: &Arc<AppState>) {
-    let fresh = games::scan(&state.dirs);
+    let fresh = library::scan(&state.dirs);
     let ids: Vec<String> = {
         let mut games = state.games.lock().unwrap();
         *games = fresh;
-        games.iter().take(4).map(|game| game.id.clone()).collect()
+        games
+            .iter()
+            .filter(|game| game.platform == library::Platform::Nes && !game.unverified)
+            .take(6)
+            .map(|game| game.id.clone())
+            .collect()
     };
     for id in ids {
         enqueue_cover(state, &id);
@@ -242,6 +263,10 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
         let id = path.trim_start_matches("/api/cover/");
         return serve_cover(request, state, id);
     }
+    if method == Method::Get && path.starts_with("/api/background/") {
+        let id = path.trim_start_matches("/api/background/");
+        return serve_background(request, state, id);
+    }
 
     match (method.clone(), path.as_str()) {
         (Method::Get, "/api/games") => {
@@ -258,7 +283,8 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
                 StatusCode(200),
                 json!({
                     "running": running.is_some(),
-                    "title": running,
+                    "title": running.as_ref().map(|game| game.title.clone()),
+                    "platform": running.as_ref().map(|game| game.platform.as_str()),
                 }),
             )
         }
@@ -285,6 +311,124 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
                 eprintln!("ui: cannot save settings: {error:#}");
             }
             respond_json(request, StatusCode(200), settings_payload(state))
+        }
+        (Method::Get, "/api/runners") => {
+            let config = state.runners.lock().unwrap().clone();
+            respond_json(request, StatusCode(200), runners_payload(&config))
+        }
+        (Method::Post, "/api/runners") => {
+            let values: runners::RunnerConfig = match serde_json::from_str(&body) {
+                Ok(values) => values,
+                Err(error) => {
+                    return respond_json(
+                        request,
+                        StatusCode(400),
+                        json!({"ok": false, "error": format!("bad request: {error}")}),
+                    )
+                }
+            };
+            let mut config = values;
+            runners::normalize(&mut config);
+            if let Err(error) = runners::save(&config) {
+                return respond_json(
+                    request,
+                    StatusCode(409),
+                    json!({"ok": false, "error": error.to_string()}),
+                );
+            }
+            *state.runners.lock().unwrap() = config.clone();
+            respond_json(
+                request,
+                StatusCode(200),
+                json!({
+                    "ok": true,
+                    "runners": runners_payload(&config)["runners"].clone(),
+                    "path": runners::config_path().display().to_string(),
+                }),
+            )
+        }
+        (Method::Post, "/api/library/add") => {
+            #[derive(Deserialize)]
+            struct AddRequest {
+                title: String,
+                platform: String,
+                path: String,
+                #[serde(default)]
+                cover: Option<String>,
+                #[serde(default)]
+                runner: Option<String>,
+            }
+            let values: AddRequest = match serde_json::from_str(&body) {
+                Ok(values) => values,
+                Err(error) => {
+                    return respond_json(
+                        request,
+                        StatusCode(400),
+                        json!({"ok": false, "error": format!("bad request: {error}")}),
+                    )
+                }
+            };
+            match library::add_manual(
+                &values.title,
+                &values.platform,
+                &values.path,
+                values.cover.as_deref(),
+                values.runner.as_deref(),
+            ) {
+                Ok(game) => {
+                    rescan_games(state);
+                    let game = state
+                        .games
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|entry| entry.id == game.id)
+                        .cloned()
+                        .unwrap_or(game);
+                    enqueue_cover(state, &game.id);
+                    respond_json(
+                        request,
+                        StatusCode(200),
+                        json!({"ok": true, "game": game_json(&game)}),
+                    )
+                }
+                Err(error) => respond_json(
+                    request,
+                    StatusCode(409),
+                    json!({"ok": false, "error": format!("{error:#}")}),
+                ),
+            }
+        }
+        (Method::Post, "/api/library/remove") => {
+            #[derive(Deserialize)]
+            struct RemoveRequest {
+                id: String,
+            }
+            let values: RemoveRequest = match serde_json::from_str(&body) {
+                Ok(values) => values,
+                Err(error) => {
+                    return respond_json(
+                        request,
+                        StatusCode(400),
+                        json!({"ok": false, "error": format!("bad request: {error}")}),
+                    )
+                }
+            };
+            match library::remove_manual(&values.id) {
+                Ok(removed) => {
+                    rescan_games(state);
+                    respond_json(
+                        request,
+                        StatusCode(200),
+                        json!({"ok": true, "removed": removed}),
+                    )
+                }
+                Err(error) => respond_json(
+                    request,
+                    StatusCode(409),
+                    json!({"ok": false, "error": error.to_string()}),
+                ),
+            }
         }
         (Method::Post, "/api/store/download") => {
             #[derive(Deserialize)]
@@ -317,6 +461,8 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
                 id: Option<String>,
                 #[serde(default)]
                 file: Option<String>,
+                #[serde(default)]
+                platform: Option<String>,
             }
             let values: LaunchRequest = match serde_json::from_str(&body) {
                 Ok(values) => values,
@@ -328,11 +474,24 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
                     )
                 }
             };
-            match launch_game(state, values.id.as_deref(), values.file.as_deref()) {
-                Ok(title) => respond_json(
+            let platform = values
+                .platform
+                .as_deref()
+                .and_then(library::Platform::parse);
+            match launch_game(
+                state,
+                values.id.as_deref(),
+                values.file.as_deref(),
+                platform,
+            ) {
+                Ok(game) => respond_json(
                     request,
                     StatusCode(200),
-                    json!({"ok": true, "title": title}),
+                    json!({
+                        "ok": true,
+                        "title": game.title,
+                        "platform": game.platform.as_str(),
+                    }),
                 ),
                 Err(error) => respond_json(
                     request,
@@ -387,7 +546,23 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
 
 fn games_payload(state: &AppState, url: &str) -> Value {
     let games = state.games.lock().unwrap();
-    let total = games.len();
+    let filter = query_param(url, "platform")
+        .as_deref()
+        .and_then(library::Platform::parse);
+    let counts = json!({
+        "nes": games.iter().filter(|game| game.platform == library::Platform::Nes).count(),
+        "ps4": games.iter().filter(|game| game.platform == library::Platform::Ps4).count(),
+        "pc": games.iter().filter(|game| game.platform == library::Platform::Pc).count(),
+    });
+    let filtered: Vec<&library::GameInfo> = games
+        .iter()
+        .filter(|game| {
+            filter
+                .map(|platform| game.platform == platform)
+                .unwrap_or(true)
+        })
+        .collect();
+    let total = filtered.len();
     let limit = query_param(url, "limit")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(80)
@@ -397,7 +572,7 @@ fn games_payload(state: &AppState, url: &str) -> Value {
         .unwrap_or(0)
         .min(total);
     let end = (offset + limit).min(total);
-    let items: Vec<Value> = games[offset..end]
+    let items: Vec<Value> = filtered[offset..end]
         .iter()
         .map(|game| game_json(game))
         .collect();
@@ -406,35 +581,78 @@ fn games_payload(state: &AppState, url: &str) -> Value {
         "total": total,
         "offset": offset,
         "limit": limit,
+        "platform": filter.map(|platform| platform.as_str()).unwrap_or("all"),
+        "counts": counts,
         "dirs": state.dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
+        "library_dirs": {
+            "nes": state.dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
+            "ps4": library::ps4_dirs().iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
+            "pc": library::pc_dirs().iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
+        },
     })
 }
 
-fn game_json(game: &games::GameInfo) -> Value {
-    let cache = games::cover_cache_path(game);
-    let cover = if cache.exists() {
-        file_url(&cache).map(Value::String).unwrap_or(Value::Null)
-    } else {
-        Value::Null
-    };
-    let cover_http = if cache.exists() {
-        Value::String(format!("/api/cover/{}", game.id))
-    } else {
-        Value::Null
-    };
+fn game_json(game: &library::GameInfo) -> Value {
+    let cover_path = cover_source(game);
+    let background_path = background_source(game);
+    let cover = cover_path
+        .as_ref()
+        .and_then(|path| file_url(path))
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    let cover_http = cover_path
+        .as_ref()
+        .map(|_| Value::String(format!("/api/cover/{}", game.id)))
+        .unwrap_or(Value::Null);
+    let background = background_path
+        .as_ref()
+        .and_then(|path| file_url(path))
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    let background_http = background_path
+        .as_ref()
+        .map(|_| Value::String(format!("/api/background/{}", game.id)))
+        .unwrap_or(Value::Null);
     json!({
         "id": game.id,
         "title": game.title,
+        "platform": game.platform.as_str(),
+        "platform_label": game.platform.label(),
         "file": game.path.file_name().and_then(|value| value.to_str()).unwrap_or(""),
-        "mapper": game.mapper_name,
+        "folder": game.root.file_name().and_then(|value| value.to_str()).unwrap_or(""),
+        "mapper": game.mapper_name.clone().unwrap_or_default(),
         "prg_kb": game.prg_kb,
         "chr_kb": game.chr_kb,
         "battery": game.battery,
+        "serial": game.serial,
+        "unverified": game.unverified,
+        "manual": game.manual,
+        "runner": game.runner,
         "size_kb": game.size_kb,
         "size": games::human_kb(game.size_kb),
         "cover": cover,
         "cover_http": cover_http,
+        "background": background,
+        "background_http": background_http,
     })
+}
+
+fn cover_source(game: &library::GameInfo) -> Option<PathBuf> {
+    if game.platform == library::Platform::Nes {
+        let info = game.to_nes_info()?;
+        let path = games::cover_cache_path(&info);
+        path.exists().then_some(path)
+    } else {
+        game.cover.as_ref().filter(|path| path.is_file()).cloned()
+    }
+}
+
+fn background_source(game: &library::GameInfo) -> Option<PathBuf> {
+    game.background
+        .as_ref()
+        .filter(|path| path.is_file())
+        .cloned()
+        .or_else(|| cover_source(game))
 }
 
 fn search_payload(state: &AppState, url: &str) -> Value {
@@ -442,6 +660,9 @@ fn search_payload(state: &AppState, url: &str) -> Value {
         .unwrap_or_default()
         .trim()
         .to_lowercase();
+    let filter = query_param(url, "platform")
+        .as_deref()
+        .and_then(library::Platform::parse);
     let limit = query_param(url, "limit")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(12)
@@ -451,15 +672,27 @@ fn search_payload(state: &AppState, url: &str) -> Value {
     let mut total = 0usize;
     if !query.is_empty() {
         for (index, game) in games.iter().enumerate() {
-            if game.title.to_lowercase().contains(&query)
-                || game
-                    .path
+            if filter
+                .map(|platform| game.platform != platform)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let haystack = format!(
+                "{} {} {} {}",
+                game.title,
+                game.path
                     .file_name()
                     .and_then(|value| value.to_str())
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .contains(&query)
-            {
+                    .unwrap_or(""),
+                game.root
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or(""),
+                game.serial.as_deref().unwrap_or("")
+            )
+            .to_lowercase();
+            if haystack.contains(&query) {
                 total += 1;
                 if matches.len() < limit {
                     let mut value = game_json(game);
@@ -546,6 +779,10 @@ fn store_payload(state: &AppState) -> Value {
             json!({
                 "id": game.id,
                 "title": game.title,
+                "platform": "nes",
+                "platform_label": "NES",
+                "unverified": false,
+                "manual": false,
                 "author": game.author,
                 "genre": game.genre,
                 "players": game.players,
@@ -570,6 +807,31 @@ fn store_payload(state: &AppState) -> Value {
     })
 }
 
+fn runners_payload(config: &runners::RunnerConfig) -> Value {
+    let items: Vec<Value> = config
+        .runners
+        .iter()
+        .map(|runner| {
+            json!({
+                "id": runner.id,
+                "label": runner.label,
+                "platform": runner.platform.as_str(),
+                "platform_label": runner.platform.label(),
+                "path": runner.path,
+                "args": runner.args,
+                "builtin": runner.builtin,
+                "enabled": runner.enabled,
+                "description": runner.description,
+                "available": runners::is_available(runner),
+            })
+        })
+        .collect();
+    json!({
+        "path": runners::config_path().display().to_string(),
+        "runners": items,
+    })
+}
+
 fn settings_payload(state: &AppState) -> Value {
     json!({
         "mute": *state.mute.lock().unwrap(),
@@ -579,23 +841,19 @@ fn settings_payload(state: &AppState) -> Value {
 }
 
 fn settings_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("EMDENDI_CONFIG_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir).join("settings.json");
-        }
-    }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_else(|| PathBuf::from(".config"));
-    base.join("emdendi").join("settings.json")
+    crate::config::path("settings.json")
 }
 
 fn load_settings() -> PersistedSettings {
-    let Ok(text) = std::fs::read_to_string(settings_path()) else {
-        return PersistedSettings::default();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
+    for path in [settings_path(), crate::config::legacy_path("settings.json")] {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if let Ok(settings) = serde_json::from_str(&text) {
+            return settings;
+        }
+    }
+    PersistedSettings::default()
 }
 
 fn persist_settings(state: &AppState) -> Result<()> {
@@ -603,14 +861,7 @@ fn persist_settings(state: &AppState) -> Result<()> {
         mute: *state.mute.lock().unwrap(),
         fullscreen: *state.fullscreen.lock().unwrap(),
     };
-    let path = settings_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, serde_json::to_vec_pretty(&settings)?)?;
-    std::fs::rename(temporary, path)?;
-    Ok(())
+    crate::config::write_json_atomic(&settings_path(), &settings)
 }
 
 fn start_download(state: &Arc<AppState>, id: &str) -> Result<()> {
@@ -653,17 +904,12 @@ fn start_download(state: &Arc<AppState>, id: &str) -> Result<()> {
                     runtime.status[index] = ItemStatus::Downloading { received, total };
                 }
                 DownloadMsg::Done { index, path } => {
-                    if let Ok(info) = games::parse_info(&path) {
+                    let game_id = games::parse_info(&path).ok().map(|info| {
                         eprintln!("ui: installed {} ({})", info.title, path.display());
-                        let game_id = info.id.clone();
-                        {
-                            let mut games = state.games.lock().unwrap();
-                            games.retain(|game| game.id != info.id);
-                            games.push(info);
-                            games.sort_by(|a, b| {
-                                a.title.to_lowercase().cmp(&b.title.to_lowercase())
-                            });
-                        }
+                        info.id
+                    });
+                    rescan_games(&state);
+                    if let Some(game_id) = game_id {
                         enqueue_cover(&state, &game_id);
                     }
                     runtime.status[index] = ItemStatus::Installed(path);
@@ -684,64 +930,113 @@ fn start_download(state: &Arc<AppState>, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn find_game(state: &AppState, id: Option<&str>, file: Option<&str>) -> Option<games::GameInfo> {
+fn find_game(
+    state: &AppState,
+    id: Option<&str>,
+    file: Option<&str>,
+    platform: Option<library::Platform>,
+) -> Option<library::GameInfo> {
     state
         .games
         .lock()
         .unwrap()
         .iter()
         .find(|game| {
-            id.map(|id| game.id == id).unwrap_or(false)
-                || file
-                    .map(|file| {
-                        game.path
-                            .file_name()
-                            .and_then(|value| value.to_str())
-                            .map(|name| name == file)
-                            .unwrap_or(false)
-                    })
+            if let Some(id) = id {
+                if game.id == id {
+                    return true;
+                }
+            }
+            if let Some(file) = file {
+                if platform
+                    .map(|value| value != game.platform)
                     .unwrap_or(false)
+                {
+                    return false;
+                }
+                return game
+                    .path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .map(|name| name == file)
+                    .unwrap_or(false);
+            }
+            false
         })
         .cloned()
 }
 
-fn launch_game(state: &Arc<AppState>, id: Option<&str>, file: Option<&str>) -> Result<String> {
-    let mut game = find_game(state, id, file);
+fn launch_game(
+    state: &Arc<AppState>,
+    id: Option<&str>,
+    file: Option<&str>,
+    platform: Option<library::Platform>,
+) -> Result<library::GameInfo> {
+    let mut game = find_game(state, id, file, platform);
     if game.is_none() {
         rescan_games(state);
-        game = find_game(state, id, file);
+        game = find_game(state, id, file, platform);
     }
-    let game = game.context("ROM не найден — обнови библиотеку или скачай игру заново")?;
+    let game = game.context("игра не найдена — обнови библиотеку")?;
+    if game.unverified {
+        bail!("игра помечена как unverified: формат файла не поддерживается");
+    }
+    let runner_config = state.runners.lock().unwrap().clone();
+    let runner = runners::for_platform(&runner_config, game.platform)
+        .with_context(|| format!("нет включённого раннера для {}", game.platform.label()))?;
+    let fullscreen = *state.fullscreen.lock().unwrap();
+    let mute = *state.mute.lock().unwrap();
+    let mut command = runners::build_command(&runner, &game, state.scale, fullscreen, mute)?;
     {
-        if state.running.lock().unwrap().is_some() {
+        let mut running = state.running.lock().unwrap();
+        if running.is_some() {
             bail!("игра уже запущена");
         }
+        *running = Some(RunningGame {
+            title: game.title.clone(),
+            platform: game.platform,
+        });
     }
-    let exe = std::env::current_exe().context("cannot locate emulator binary")?;
-    let mut command = Command::new(exe);
-    command.arg("--scale").arg(state.scale.to_string());
-    if *state.fullscreen.lock().unwrap() {
-        command.arg("--fullscreen");
-    }
-    if *state.mute.lock().unwrap() {
-        command.arg("--mute");
-    }
-    command.arg(&game.path);
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("cannot launch {}", game.path.display()))?;
-    let title = game.title.clone();
-    *state.running.lock().unwrap() = Some(title.clone());
-    eprintln!("ui: launch {}", game.path.display());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            *state.running.lock().unwrap() = None;
+            return Err(error).with_context(|| {
+                format!(
+                    "не удалось запустить «{}» ({}) для {}. Проверь путь в Настройках → Раннеры / Платформы",
+                    runner.label,
+                    runner.platform.label(),
+                    game.title
+                )
+            });
+        }
+    };
+    eprintln!(
+        "ui: launch {} [{}] via {}",
+        game.path.display(),
+        game.platform.label(),
+        runner.label
+    );
     let state = Arc::clone(state);
     thread::spawn(move || {
-        let _ = child.wait();
+        match child.wait() {
+            Ok(status) => eprintln!("ui: game finished ({status})"),
+            Err(error) => eprintln!("ui: cannot wait for game: {error}"),
+        }
         *state.running.lock().unwrap() = None;
     });
-    Ok(title)
+    Ok(game)
 }
 
 fn serve_cover(request: Request, state: &AppState, id: &str) -> Result<()> {
+    serve_game_asset(request, state, id, false)
+}
+
+fn serve_background(request: Request, state: &AppState, id: &str) -> Result<()> {
+    serve_game_asset(request, state, id, true)
+}
+
+fn serve_game_asset(request: Request, state: &AppState, id: &str, background: bool) -> Result<()> {
     let game = state
         .games
         .lock()
@@ -757,14 +1052,43 @@ fn serve_cover(request: Request, state: &AppState, id: &str) -> Result<()> {
             "text/plain; charset=utf-8",
         );
     };
-    match std::fs::read(games::cover_cache_path(&game)) {
-        Ok(png) => respond_data(request, StatusCode(200), &png, "image/png"),
+    let path = if background {
+        background_source(&game)
+    } else {
+        cover_source(&game)
+    };
+    let Some(path) = path else {
+        return respond_data(
+            request,
+            StatusCode(404),
+            b"no art",
+            "text/plain; charset=utf-8",
+        );
+    };
+    match std::fs::read(&path) {
+        Ok(data) => respond_data(request, StatusCode(200), &data, mime_for_path(&path)),
         Err(_) => respond_data(
             request,
             StatusCode(404),
-            b"no cover",
+            b"no art",
             "text/plain; charset=utf-8",
         ),
+    }
+}
+
+fn mime_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
     }
 }
 

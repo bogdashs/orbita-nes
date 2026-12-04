@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "runners": [
+    {
+      "id": "nes",
+      "label": "Orbita NES Core",
+      "platform": "nes",
+      "path": "",
+      "args": ["{rom}"],
+      "builtin": true,
+      "enabled": true,
+      "description": "Встроенное ядро Orbita. Пустой путь использует текущий бинарник; аргументы добавляются после внутренних флагов."
+    },
+    {
+      "id": "ps4",
+      "label": "ShadPS4",
+      "platform": "ps4",
+      "path": "shadps4",
+      "args": ["-g", "{rom}", "-f"],
+      "builtin": false,
+      "enabled": true,
+      "description": "Внешний эмулятор PS4. {rom} — путь к eboot.bin игры."
+    },
+    {
+      "id": "pc",
+      "label": "PC / Proton",
+      "platform": "pc",
+      "path": "",
+      "args": [],
+      "builtin": false,
+      "enabled": true,
+      "description": "Нативный запуск или обёртка (wine, umu-run, proton). Пустой путь запускает {rom} напрямую."
+    }
+  ]
+}

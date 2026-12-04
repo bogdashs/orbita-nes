@@ -1160,10 +1160,103 @@ fn import_wine_games() {
                 changed = true;
             }
         }
+        import_prefix_folder_games(
+            &prefix,
+            &mut manual,
+            &mut seen_paths,
+            &library_roots,
+            &mut changed,
+        );
     }
     if changed {
         if let Err(error) = save_manual(&manual) {
             eprintln!("library: cannot save imported Wine games: {error:#}");
+        }
+    }
+}
+
+/// Some installers create files without an uninstall registry entry. Look in
+/// the standard Windows install folders inside the same prefix as a fallback.
+fn import_prefix_folder_games(
+    prefix: &WinePrefix,
+    manual: &mut ManualConfig,
+    seen_paths: &mut HashSet<String>,
+    library_roots: &[PathBuf],
+    changed: &mut bool,
+) {
+    let mut roots = vec![prefix.drive_c.join("Games")];
+    roots.push(prefix.drive_c.join("Program Files"));
+    roots.push(prefix.drive_c.join("Program Files (x86)"));
+    for root in roots {
+        let Ok(read) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if name.starts_with('.')
+                || matches!(
+                    lower.as_str(),
+                    "common files"
+                        | "windows"
+                        | "windows nt"
+                        | "internet explorer"
+                        | "windows media player"
+                        | "windows mail"
+                        | "wine"
+                        | "wine mono"
+                        | "wine gecko"
+                        | "mono"
+                        | "gecko"
+                        | "dotnet"
+                        | "microsoft"
+                        | "microsoft.net"
+                        | "microsoft sdks"
+                        | "microsoft visual studio"
+                        | "msbuild"
+                        | "reference assemblies"
+                        | "uninstall"
+                        | "temp"
+                )
+            {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(launch) = find_wine_game_exe(&path, None, &name, Some(prefix)) else {
+                continue;
+            };
+            let canonical_launch = launch.canonicalize().unwrap_or_else(|_| launch.clone());
+            let canonical_key = canonical_launch.to_string_lossy().to_string();
+            if manual
+                .ignored_wine
+                .iter()
+                .any(|ignored| ignored == &canonical_key)
+                || seen_paths.contains(&canonical_key)
+            {
+                continue;
+            }
+            if library_roots.iter().any(|root| {
+                let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+                canonical_launch.starts_with(canonical_root)
+            }) {
+                continue;
+            }
+            manual.games.push(ManualEntry {
+                title: title_from_path(&path),
+                platform: Platform::Pc,
+                path: launch.to_string_lossy().to_string(),
+                cover: None,
+                runner: None,
+                proton_prefix: prefix
+                    .compat
+                    .as_ref()
+                    .map(|value| value.to_string_lossy().to_string()),
+            });
+            seen_paths.insert(canonical_key);
+            *changed = true;
         }
     }
 }
@@ -1743,6 +1836,35 @@ mod tests {
         };
         let resolved = wine_path_to_linux_with_prefix("C:\\Games\\Test", &prefix).unwrap();
         assert_eq!(resolved, game_dir.canonicalize().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefix_folder_fallback_finds_installed_game() {
+        let dir = std::env::temp_dir().join(format!("orbita-prefix-games-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pfx = dir.join("pfx");
+        let games = pfx.join("drive_c/Games/Test Game");
+        fs::create_dir_all(&games).unwrap();
+        fs::write(games.join("TestGame.exe"), vec![0u8; 100]).unwrap();
+        fs::write(games.join("unins000.exe"), b"uninstaller").unwrap();
+        fs::write(games.join("vcredist_x64.exe"), b"redist").unwrap();
+        let prefix = WinePrefix {
+            root: pfx.clone(),
+            drive_c: pfx.join("drive_c"),
+            compat: Some(dir.clone()),
+        };
+        let mut manual = ManualConfig::default();
+        let mut seen = HashSet::new();
+        let mut changed = false;
+        import_prefix_folder_games(&prefix, &mut manual, &mut seen, &[], &mut changed);
+        assert!(changed);
+        assert_eq!(manual.games.len(), 1);
+        assert!(manual.games[0].path.ends_with("TestGame.exe"));
+        assert_eq!(
+            manual.games[0].proton_prefix.as_deref(),
+            Some(dir.to_string_lossy().as_ref())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

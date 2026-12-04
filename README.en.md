@@ -117,6 +117,30 @@ Three profiles ship by default:
 `{title}` are also supported. Edit the path and arguments in Settings →
 Runners / Platforms. See [`runners.example.json`](runners.example.json).
 
+### Installing repacks
+
+For Windows repacks Orbita uses GE-Proton and `umu-launcher`
+(`scripts/orbita-pc-runner.sh`, installed as
+`~/.local/share/orbita/orbita-pc.sh`). The installer runs in a safe
+compatibility profile **in the same prefix** as the future game:
+
+- `PROTON_NO_ESYNC=1` and `PROTON_NO_FSYNC=1`, so XTool/ISDone and other
+  multithreaded unpackers do not corrupt files;
+- `WINEDLLOVERRIDES="dxgi,d3d11,d3d10core,d3d9=b"` keeps the installer window
+  on GDI instead of DXVK;
+- `GAMEID=0`, `PROTON_LOG=0` for umu-run;
+- after the installer exits the runner waits for the whole prefix
+  (`wineserver -w`), then Orbita scans `drive_c/Games`, `Program Files` and
+  uninstall registry entries.
+
+The installed game then launches in the normal game profile with DXVK/VKD3D
+and esync/fsync. If `umu-run` is absent, the runner falls back to plain
+`proton run`. Put it at `~/.local/share/orbita/umu/umu-run` (the GitHub
+zipapp from Open-Wine-Components).
+
+If `/proc/sys/vm/max_map_count` is below `1048576`, launching an installer
+shows a warning that heavy repacks may fail while unpacking.
+
 While an external game is running, Orbita pauses gamepad polling and hotkeys so
 input is not duplicated; controls resume automatically when the game exits.
 

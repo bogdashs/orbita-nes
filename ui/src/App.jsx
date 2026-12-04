@@ -1982,10 +1982,11 @@ export default function App() {
         setRunning(result.title || game.title);
         setRunningPlatform(result.platform || game.platform || null);
         prevRunning.current = true;
+        const launchMessage = `Запускаем ${displayTitle(game.title)} · ${platformLabel(
+          result.platform || game.platform,
+        )}`;
         showToast(
-          `Запускаем ${displayTitle(game.title)} · ${platformLabel(
-            result.platform || game.platform,
-          )}`,
+          result.warning ? `${launchMessage}. ${result.warning}` : launchMessage,
         );
       } catch (error) {
         showToast(error.message);

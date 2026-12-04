@@ -305,6 +305,11 @@ pub fn build_command(
     if let Some(prefix) = game.proton_prefix.as_deref() {
         command.env("ORBITA_PROTON_PREFIX", prefix);
     }
+    if game.installer {
+        command.env("ORBITA_INSTALLER", "1");
+    } else {
+        command.env_remove("ORBITA_INSTALLER");
+    }
     if root.is_dir() {
         command.current_dir(root);
     }

@@ -707,6 +707,11 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
                         "ok": true,
                         "title": game.title,
                         "platform": game.platform.as_str(),
+                        "warning": if game.installer {
+                            max_map_count_warning()
+                        } else {
+                            None
+                        },
                     }),
                 ),
                 Err(error) => respond_json(
@@ -2658,6 +2663,17 @@ fn start_download(state: &Arc<AppState>, id: &str) -> Result<()> {
         }
     });
     Ok(())
+}
+
+fn max_map_count_warning() -> Option<String> {
+    let value = std::fs::read_to_string("/proc/sys/vm/max_map_count").ok()?;
+    let count = value.trim().parse::<u64>().ok()?;
+    if count >= 1_048_576 {
+        return None;
+    }
+    Some(format!(
+        "vm.max_map_count = {count}, меньше 1048576: тяжёлые репаки могут          упасть при распаковке. Увеличь лимит: sudo sysctl -w          vm.max_map_count=1048576"
+    ))
 }
 
 fn find_game(

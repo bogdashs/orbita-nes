@@ -27,7 +27,8 @@ function clamp(value, min, max) {
 }
 
 function initialOf(title) {
-  return (title || "?").trim().charAt(0).toUpperCase();
+  const letter = displayTitle(title).match(/\p{L}/u);
+  return letter ? letter[0].toUpperCase() : "?";
 }
 
 const PROTECTED_NUMERIC_TITLES = [

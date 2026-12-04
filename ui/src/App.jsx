@@ -8,6 +8,7 @@ import {
   PlayIcon,
   PowerIcon,
   RefreshIcon,
+  SearchIcon,
 } from "./icons";
 
 const TABS = [
@@ -24,6 +25,10 @@ function clamp(value, min, max) {
 
 function initialOf(title) {
   return (title || "?").trim().charAt(0).toUpperCase();
+}
+
+function normalizeSearch(value) {
+  return String(value ?? "").toLocaleLowerCase("ru");
 }
 
 function useClock() {
@@ -91,6 +96,7 @@ function useGamepad(handlers, enabled = true) {
           onConfirm: button(0),
           onBack: button(1),
           onMenu: button(3) || button(9),
+          onSearch: button(8),
           onUp: button(12),
           onDown: button(13),
         };
@@ -104,6 +110,7 @@ function useGamepad(handlers, enabled = true) {
           press(states.onConfirm, "onConfirm", false, now);
           press(states.onBack, "onBack", false, now);
           press(states.onMenu, "onMenu", false, now);
+          press(states.onSearch, "onSearch", false, now);
           press(states.onUp, "onUp", false, now);
           press(states.onDown, "onDown", false, now);
         }
@@ -196,7 +203,7 @@ function Ambient({ url, title }) {
   );
 }
 
-function TopBar({ tab, onTab, connected, clock }) {
+function TopBar({ tab, onTab, connected, clock, onSearch }) {
   return (
     <header className="topbar">
       <div className="top-left">
@@ -218,6 +225,15 @@ function TopBar({ tab, onTab, connected, clock }) {
         </nav>
       </div>
       <div className="system">
+        <button
+          type="button"
+          className="search-button"
+          aria-label="Поиск"
+          title="Поиск (/)"
+          onClick={onSearch}
+        >
+          <SearchIcon size={18} />
+        </button>
         <span className="clock">{clock}</span>
         <GamepadIcon active={connected} />
       </div>
@@ -353,6 +369,109 @@ function Menu({ tab, item, game, onClose, onRefresh, onCatalog, onQuit }) {
   );
 }
 
+function SearchOverlay({
+  scope,
+  query,
+  onQuery,
+  results,
+  index,
+  onMove,
+  onHover,
+  onSelect,
+  onClose,
+  inputRef,
+}) {
+  const catalog = scope === "catalog";
+  const placeholder = catalog ? "Поиск в каталоге" : "Поиск игр";
+
+  const handleKeyDown = (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      event.stopPropagation();
+      onMove(event.key === "ArrowDown" ? 1 : -1);
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.stopPropagation();
+      onSelect(index);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+      return;
+    }
+    if (event.key === "Tab") {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+
+  return (
+    <div
+      className="search-scrim"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="search-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label={placeholder}
+      >
+        <div className="search-field">
+          <SearchIcon size={20} />
+          <input
+            ref={inputRef}
+            className="search-input"
+            type="text"
+            value={query}
+            placeholder={placeholder}
+            aria-label={placeholder}
+            autoComplete="off"
+            spellCheck="false"
+            onChange={(event) => onQuery(event.target.value)}
+            onKeyDown={handleKeyDown}
+          />
+        </div>
+        {results.length ? (
+          <div className="search-results" role="listbox" aria-label="Результаты поиска">
+            {results.map((result, rowIndex) => {
+              const item = result.item;
+              const meta = catalog
+                ? [item.author, item.genre, item.size].filter(Boolean).join(" · ")
+                : [item.file, item.mapper, item.size].filter(Boolean).join(" · ");
+              return (
+                <button
+                  key={`${catalog ? "catalog" : "game"}-${
+                    item.id ?? result.sourceIndex
+                  }`}
+                  type="button"
+                  role="option"
+                  aria-selected={rowIndex === index}
+                  className={`search-row ${rowIndex === index ? "active" : ""}`}
+                  onMouseEnter={() => onHover(rowIndex)}
+                  onClick={() => onSelect(rowIndex)}
+                >
+                  <span className="search-row-title">
+                    {item.title || item.file || "Без названия"}
+                  </span>
+                  <span className="search-row-meta">{meta}</span>
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="search-empty">Ничего не найдено</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function Settings({ settings, dirs, connected, onToggle }) {
   return (
     <section className="settings">
@@ -426,15 +545,21 @@ export default function App() {
   const [catalogIndex, setCatalogIndex] = useState(0);
   const [settings, setSettings] = useState({ mute: false, fullscreen: false });
   const [running, setRunning] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [bootPhase, setBootPhase] = useState("loading");
+  const [bootMinElapsed, setBootMinElapsed] = useState(false);
+  const [bootDataReady, setBootDataReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [toast, setToast] = useState(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [searchIndex, setSearchIndex] = useState(0);
   const clock = useClock();
   const padEnabled = !new URLSearchParams(window.location.search).has("nopad");
   const toastTimer = useRef(0);
   const prevRunning = useRef(false);
   const prevStatus = useRef(new Map());
+  const searchInputRef = useRef(null);
 
   const displayGames = useMemo(
     () => games.map((game) => ({ ...game, cover: coverFor(game) })),
@@ -463,6 +588,44 @@ export default function App() {
   const ambientUrl =
     tab === "catalog" ? selectedItem?.cover : selectedGame?.cover;
   const ambientTitle = activeItem?.title || "Orbita";
+  const searchScope = tab === "catalog" ? "catalog" : "games";
+
+  const searchResults = useMemo(() => {
+    if (!searchOpen) return [];
+    const source = searchScope === "catalog" ? displayCatalog : displayGames;
+    const needle = normalizeSearch(query.trim());
+    const limit = needle ? 8 : 6;
+    const matches = [];
+    for (let sourceIndex = 0; sourceIndex < source.length; sourceIndex += 1) {
+      const item = source[sourceIndex];
+      const haystack =
+        searchScope === "catalog"
+          ? normalizeSearch(`${item.title || ""} ${item.author || ""} ${item.genre || ""}`)
+          : normalizeSearch(`${item.title || ""} ${item.file || ""}`);
+      if (!needle || haystack.includes(needle)) {
+        matches.push({ item, sourceIndex });
+        if (matches.length >= limit) break;
+      }
+    }
+    return matches;
+  }, [searchOpen, searchScope, displayGames, displayCatalog, query]);
+
+  useEffect(() => {
+    if (!searchOpen) return undefined;
+    const id = requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(id);
+  }, [searchOpen]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    setSearchIndex((current) => {
+      const next = clamp(current, 0, Math.max(0, searchResults.length - 1));
+      return next === current ? current : next;
+    });
+  }, [searchOpen, searchResults.length]);
 
   const showToast = useCallback((text) => {
     setToast({ text, id: Date.now() });
@@ -512,13 +675,29 @@ export default function App() {
       } catch (error) {
         if (alive) showToast(error.message);
       } finally {
-        if (alive) setLoading(false);
+        if (alive) setBootDataReady(true);
       }
     })();
     return () => {
       alive = false;
     };
   }, [showToast]);
+
+  useEffect(() => {
+    const id = window.setTimeout(() => setBootMinElapsed(true), 450);
+    return () => window.clearTimeout(id);
+  }, []);
+
+  useEffect(() => {
+    if (bootPhase !== "loading" || !bootMinElapsed || !bootDataReady) return;
+    setBootPhase("leaving");
+  }, [bootPhase, bootMinElapsed, bootDataReady]);
+
+  useEffect(() => {
+    if (bootPhase !== "leaving") return undefined;
+    const id = window.setTimeout(() => setBootPhase("ready"), 300);
+    return () => window.clearTimeout(id);
+  }, [bootPhase]);
 
   useEffect(() => {
     if (tab === "settings") {
@@ -632,6 +811,56 @@ export default function App() {
     [tab, games.length, catalog.length],
   );
 
+  const openSearch = useCallback(() => {
+    setMenuOpen(false);
+    setQuery("");
+    setSearchIndex(0);
+    setSearchOpen(true);
+  }, []);
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    setQuery("");
+    setSearchIndex(0);
+  }, []);
+
+  const changeQuery = useCallback((value) => {
+    setQuery(value);
+    setSearchIndex(0);
+  }, []);
+
+  const moveSearchIndex = useCallback(
+    (delta) => {
+      setSearchIndex((current) =>
+        clamp(current + delta, 0, Math.max(0, searchResults.length - 1)),
+      );
+    },
+    [searchResults.length],
+  );
+
+  const selectSearchResult = useCallback(
+    (index = searchIndex) => {
+      const result = searchResults[index];
+      if (!result) return;
+      if (searchScope === "catalog") {
+        setCatalogIndex(result.sourceIndex);
+      } else {
+        setGameIndex(result.sourceIndex);
+        if (tab === "settings") setTab("games");
+      }
+      closeSearch();
+    },
+    [searchResults, searchIndex, searchScope, tab, closeSearch],
+  );
+
+  const toggleSearch = useCallback(() => {
+    if (searchOpen) {
+      closeSearch();
+    } else {
+      openSearch();
+    }
+  }, [searchOpen, closeSearch, openSearch]);
+
   const cycleTab = useCallback((delta) => {
     setTab((current) => {
       const index = TABS.findIndex((item) => item.id === current);
@@ -733,27 +962,82 @@ export default function App() {
 
   const connected = useGamepad({
     onPrev: () => {
-      if (!menuOpen) moveSelection(-1);
+      if (!menuOpen && !searchOpen) moveSelection(-1);
     },
     onNext: () => {
-      if (!menuOpen) moveSelection(1);
+      if (!menuOpen && !searchOpen) moveSelection(1);
     },
-    onTabPrev: () => cycleTab(-1),
-    onTabNext: () => cycleTab(1),
-    onConfirm: confirm,
-    onBack: back,
-    onMenu: () => setMenuOpen((value) => !value),
+    onTabPrev: () => {
+      if (!searchOpen) cycleTab(-1);
+    },
+    onTabNext: () => {
+      if (!searchOpen) cycleTab(1);
+    },
+    onConfirm: () => {
+      if (searchOpen) {
+        selectSearchResult();
+      } else {
+        confirm();
+      }
+    },
+    onBack: () => {
+      if (searchOpen) {
+        closeSearch();
+      } else {
+        back();
+      }
+    },
+    onMenu: () => {
+      if (!searchOpen) setMenuOpen((value) => !value);
+    },
+    onSearch: toggleSearch,
     onUp: () => {
-      if (!menuOpen) cycleTab(-1);
+      if (searchOpen) {
+        moveSearchIndex(-1);
+      } else if (!menuOpen) {
+        cycleTab(-1);
+      }
     },
     onDown: () => {
-      if (!menuOpen) cycleTab(1);
+      if (searchOpen) {
+        moveSearchIndex(1);
+      } else if (!menuOpen) {
+        cycleTab(1);
+      }
     },
   }, padEnabled);
 
   useEffect(() => {
     const onKey = (event) => {
+      const target = event.target;
+      const editable =
+        target instanceof HTMLElement &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+      if (editable) return;
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        (event.key.toLowerCase() === "k" || event.code === "KeyK")
+      ) {
+        event.preventDefault();
+        if (!event.repeat) openSearch();
+        return;
+      }
       if (event.altKey || event.ctrlKey || event.metaKey) return;
+      if (searchOpen) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          closeSearch();
+        }
+        return;
+      }
+      if (event.key === "/" && !event.repeat) {
+        event.preventDefault();
+        openSearch();
+        return;
+      }
       if (event.key === "Tab") {
         event.preventDefault();
         cycleTab(event.shiftKey ? -1 : 1);
@@ -780,7 +1064,17 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [tab, menuOpen, cycleTab, back, moveSelection, confirm]);
+  }, [
+    tab,
+    menuOpen,
+    searchOpen,
+    openSearch,
+    closeSearch,
+    cycleTab,
+    back,
+    moveSelection,
+    confirm,
+  ]);
 
   const refresh = useCallback(async () => {
     setMenuOpen(false);
@@ -824,22 +1118,24 @@ export default function App() {
     };
   })();
 
-  if (loading) {
-    return (
-      <div className="app loading-screen">
-        <div className="loading-brand">
-          <span className="brand-mark" />
-          <span>Orbita</span>
-        </div>
-        <span className="loading-text">Загрузка</span>
-      </div>
-    );
-  }
-
   return (
     <div className="app">
+      <div
+        className={`app-content ${
+          bootPhase === "loading" ? "" : "is-visible"
+        }`}
+      >
       <Ambient url={ambientUrl} title={ambientTitle} />
-      <TopBar tab={tab} onTab={(value) => { setTab(value); setMenuOpen(false); }} connected={connected} clock={clock} />
+      <TopBar
+        tab={tab}
+        onTab={(value) => {
+          setTab(value);
+          setMenuOpen(false);
+        }}
+        connected={connected}
+        clock={clock}
+        onSearch={openSearch}
+      />
 
       {tab === "settings" ? (
         <Settings
@@ -930,9 +1226,52 @@ export default function App() {
         />
       ) : null}
 
+      {searchOpen ? (
+        <SearchOverlay
+          scope={searchScope}
+          query={query}
+          onQuery={changeQuery}
+          results={searchResults}
+          index={searchIndex}
+          onMove={moveSearchIndex}
+          onHover={setSearchIndex}
+          onSelect={selectSearchResult}
+          onClose={closeSearch}
+          inputRef={searchInputRef}
+        />
+      ) : null}
+
       {toast ? (
         <div className="toast" key={toast.id} role="status">
           {toast.text}
+        </div>
+      ) : null}
+      </div>
+
+      {bootPhase !== "ready" ? (
+        <div
+          className={`loading-screen ${
+            bootPhase === "leaving" ? "is-leaving" : ""
+          }`}
+          role="status"
+          aria-live="polite"
+          aria-label="Загрузка библиотеки"
+        >
+          <div className="loading-orbit" aria-hidden="true">
+            <span className="loading-ring ring-outer" />
+            <span className="loading-ring ring-middle" />
+            <span className="loading-ring ring-inner" />
+            <span className="loading-arc" />
+            <span className="loading-satellite-orbit">
+              <span className="loading-satellite" />
+            </span>
+            <span className="brand-mark loading-mark" />
+          </div>
+          <div className="loading-wordmark">Orbita</div>
+          <div className="loading-progress" aria-hidden="true">
+            <span />
+          </div>
+          <div className="loading-text">Загрузка библиотеки</div>
         </div>
       ) : null}
     </div>

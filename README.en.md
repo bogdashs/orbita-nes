@@ -70,6 +70,8 @@ URL manually.
 | Enter / Cross | launch, download or play |
 | Tab / L1 / R1 | switch between Games / Catalog / Settings |
 | Esc / Circle | back / exit |
+| / or Ctrl+K | search the active tab |
+| Share / Select | search |
 | mouse | select a card, tab or button |
 
 ### In-game

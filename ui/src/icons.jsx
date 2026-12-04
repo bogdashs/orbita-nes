@@ -76,6 +76,25 @@ export function RefreshIcon({ size = 17 }) {
   );
 }
 
+export function SearchIcon({ size = 18 }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="10.8" cy="10.8" r="6.6" />
+      <path d="m15.6 15.6 4.6 4.6" />
+    </svg>
+  );
+}
+
 export function PowerIcon({ size = 17 }) {
   return (
     <svg

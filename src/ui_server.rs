@@ -752,6 +752,8 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
                 items,
                 total_bytes,
                 roots,
+                disk_total_bytes,
+                disk_free_bytes,
             } = storage::scan(&state.dirs);
             respond_json(
                 request,
@@ -761,6 +763,8 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
                     "items": items,
                     "total_bytes": total_bytes,
                     "roots": roots,
+                    "disk_total_bytes": disk_total_bytes,
+                    "disk_free_bytes": disk_free_bytes,
                 }),
             )
         }

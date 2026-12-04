@@ -19,6 +19,7 @@ url = "2"
 flate2 = "1"
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

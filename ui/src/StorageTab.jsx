@@ -250,29 +250,32 @@ function cardFlag(item) {
   return null;
 }
 
-function RailSkeleton() {
+function ListSkeleton() {
   return (
-    <div className="storage-skeleton-row" aria-hidden="true">
-      {Array.from({ length: 5 }, (_, index) => (
-        <div className="storage-skeleton-card" key={index}>
-          <span className="storage-skeleton-cover" />
-          <span className="storage-skeleton-line is-title" />
-          <span className="storage-skeleton-line is-sub" />
-        </div>
+    <ul className="ps5-list is-skeleton" aria-hidden="true">
+      {Array.from({ length: 6 }, (_, index) => (
+        <li className="ps5-row is-skeleton" key={index}>
+          <span className="ps5-skeleton-cover" />
+          <span className="ps5-skeleton-copy">
+            <span />
+            <span />
+          </span>
+          <span className="ps5-skeleton-size" />
+        </li>
       ))}
-    </div>
+    </ul>
   );
 }
 
-function DetailSkeleton() {
+function EmptyState({ icon, title, text, action }) {
   return (
-    <div className="storage-detail-skeleton" aria-hidden="true">
-      <span className="storage-skeleton-hero" />
-      <span className="storage-skeleton-line is-kicker" />
-      <span className="storage-skeleton-line is-title" />
-      <span className="storage-skeleton-line" />
-      <span className="storage-skeleton-line is-short" />
-      <span className="storage-skeleton-block" />
+    <div className="ps5-state">
+      <span className="ps5-state-icon">
+        <Icon name={icon} />
+      </span>
+      <h3>{title}</h3>
+      <p>{text}</p>
+      {action || null}
     </div>
   );
 }
@@ -280,7 +283,8 @@ function DetailSkeleton() {
 export default function StorageTab({ onChanged } = {}) {
   const [items, setItems] = useState([]);
   const [totalBytes, setTotalBytes] = useState(0);
-  const [roots, setRoots] = useState([]);
+  const [diskTotal, setDiskTotal] = useState(0);
+  const [diskFree, setDiskFree] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -292,8 +296,8 @@ export default function StorageTab({ onChanged } = {}) {
   const [removeError, setRemoveError] = useState("");
   const [busy, setBusy] = useState(null);
 
-  const railRef = useRef(null);
-  const cardRefs = useRef(new Map());
+  const rowRefs = useRef(new Map());
+  const searchRef = useRef(null);
   const dialogRef = useRef(null);
   const deleteLock = useRef(false);
   const focusAfterNav = useRef(false);
@@ -313,7 +317,8 @@ export default function StorageTab({ onChanged } = {}) {
             0,
           ),
       );
-      setRoots(Array.isArray(data?.roots) ? data.roots : []);
+      setDiskTotal(Number(data?.disk_total_bytes) || 0);
+      setDiskFree(Number(data?.disk_free_bytes) || 0);
     } catch (loadError) {
       if (loadError.name !== "AbortError") {
         setError(loadError.message || "Не удалось прочитать хранилище.");
@@ -339,17 +344,6 @@ export default function StorageTab({ onChanged } = {}) {
     const result = { all: items.length };
     for (const item of items) {
       result[item.platform] = (result[item.platform] || 0) + 1;
-    }
-    return result;
-  }, [items]);
-
-  const kindCounts = useMemo(() => {
-    const result = { game: 0, repack: 0, download: 0, folder: 0 };
-    for (const item of items) {
-      if (item.kind === "game") result.game += 1;
-      else if (item.kind === "repack") result.repack += 1;
-      else if (item.kind === "download") result.download += 1;
-      else if (item.kind === "folder") result.folder += 1;
     }
     return result;
   }, [items]);
@@ -389,30 +383,66 @@ export default function StorageTab({ onChanged } = {}) {
   );
 
   const usage = useMemo(() => {
-    const map = new Map();
-    const total = Number(totalBytes) || 0;
+    let games = 0;
+    let repacks = 0;
+    let other = 0;
     for (const item of items) {
-      const id = PLATFORM_ORDER.includes(item.platform)
-        ? item.platform
-        : "other";
-      const entry = map.get(id) || {
-        id,
-        label: id === "other" ? "Другое" : platformLabel(id),
-        bytes: 0,
-        count: 0,
-      };
-      entry.bytes += Number(item.size_bytes) || 0;
-      entry.count += 1;
-      map.set(id, entry);
+      const bytes = Number(item.size_bytes) || 0;
+      if (item.kind === "game") games += bytes;
+      else if (item.kind === "repack" || item.kind === "download") {
+        repacks += bytes;
+      } else {
+        other += bytes;
+      }
     }
-    return [...PLATFORM_ORDER, "other"]
-      .map((id) => map.get(id))
-      .filter(Boolean)
-      .map((entry) => ({
-        ...entry,
-        percent: total > 0 ? (entry.bytes / total) * 100 : 0,
-      }));
-  }, [items, totalBytes]);
+    const libraryTotal = games + repacks + other;
+    const diskUsed =
+      diskTotal > 0 ? Math.max(0, diskTotal - diskFree) : libraryTotal;
+    const libraryUsed =
+      diskTotal > 0 ? Math.min(libraryTotal, diskUsed) : libraryTotal;
+    const scale = libraryTotal > 0 ? libraryUsed / libraryTotal : 0;
+    const otherDisk = diskTotal > 0 ? Math.max(0, diskUsed - libraryUsed) : 0;
+    const free = diskTotal > 0 ? Math.max(0, diskTotal - diskUsed) : 0;
+    const denominator = diskTotal > 0 ? diskTotal : Math.max(libraryTotal, 1);
+    const rows = [
+      {
+        id: "games",
+        label: "Игры и приложения",
+        bytes: games * scale,
+        color: "#5b8cff",
+      },
+      {
+        id: "repacks",
+        label: "Репаки и загрузки",
+        bytes: repacks * scale,
+        color: "#6ed4a4",
+      },
+      {
+        id: "other",
+        label: "Другое",
+        bytes: other * scale + otherDisk,
+        color: "#7f8a9d",
+      },
+    ];
+    if (diskTotal > 0) {
+      rows.push({
+        id: "free",
+        label: "Свободно",
+        bytes: free,
+        color: "rgba(255, 255, 255, 0.12)",
+      });
+    }
+    return {
+      rows: rows.map((row) => ({
+        ...row,
+        percent: denominator > 0 ? (row.bytes / denominator) * 100 : 0,
+      })),
+      denominator,
+      diskUsed,
+      free,
+      libraryTotal,
+    };
+  }, [items, diskTotal, diskFree]);
 
   const selected =
     visible.find((item) => item.id === selectedId) || visible[0] || null;
@@ -435,23 +465,12 @@ export default function StorageTab({ onChanged } = {}) {
 
   useEffect(() => {
     if (!selectedId) return;
-    const node = cardRefs.current.get(selectedId);
-    const rail = railRef.current;
-    if (!node || !rail) return;
-    const nodeRect = node.getBoundingClientRect();
-    const railRect = rail.getBoundingClientRect();
-    const padding = 20;
-    if (nodeRect.left < railRect.left + padding) {
-      rail.scrollBy({
-        left: nodeRect.left - railRect.left - padding,
-        behavior: prefersReducedMotion() ? "auto" : "smooth",
-      });
-    } else if (nodeRect.right > railRect.right - padding) {
-      rail.scrollBy({
-        left: nodeRect.right - railRect.right + padding,
-        behavior: prefersReducedMotion() ? "auto" : "smooth",
-      });
-    }
+    const node = rowRefs.current.get(selectedId);
+    if (!node) return;
+    node.scrollIntoView({
+      block: "nearest",
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+    });
     if (focusAfterNav.current) {
       focusAfterNav.current = false;
       node.focus({ preventScroll: true });
@@ -548,31 +567,41 @@ export default function StorageTab({ onChanged } = {}) {
           tag === "SELECT" ||
           target.isContentEditable
         ) {
+          if (event.key === "Escape" && tag === "INPUT") {
+            setQuery("");
+            target.blur();
+          }
           return;
         }
       }
-      if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
         event.preventDefault();
         moveSelection(-1);
         return;
       }
-      if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      if (event.key === "ArrowDown" || event.key === "ArrowRight") {
         event.preventDefault();
         moveSelection(1);
         return;
       }
-      if (event.key === "Enter" && !event.repeat) {
-        const button =
-          target instanceof Element ? target.closest("button") : null;
-        if (button && !button.classList.contains("storage-card")) return;
-        if (!selected) return;
+      if (event.key === "/") {
+        event.preventDefault();
+        searchRef.current?.focus();
+        return;
+      }
+      if (event.key === "Enter" && !event.repeat && selected) {
         event.preventDefault();
         openConfirm(selected);
+        return;
+      }
+      if (event.key === "Escape" && query) {
+        event.preventDefault();
+        setQuery("");
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [dialogOpen, moveSelection, openConfirm, selected]);
+  }, [dialogOpen, moveSelection, openConfirm, selected, query]);
 
   useEffect(() => {
     if (!dialogOpen) return undefined;
@@ -649,20 +678,12 @@ export default function StorageTab({ onChanged } = {}) {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [dialogOpen, closeConfirm]);
 
-  const onRailWheel = useCallback((event) => {
-    const rail = railRef.current;
-    if (!rail) return;
-    if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
-    if (rail.scrollWidth <= rail.clientWidth) return;
-    rail.scrollLeft += event.deltaY;
-  }, []);
-
-  const usageLabel = usage.length
-    ? usage
+  const usageLabel = usage.rows.length
+    ? usage.rows
         .map(
-          (entry) =>
-            `${entry.label} — ${formatBytes(entry.bytes)}, ${formatPercent(
-              entry.percent,
+          (row) =>
+            `${row.label} — ${formatBytes(row.bytes)}, ${formatPercent(
+              row.percent,
             )}`,
         )
         .join("; ")
@@ -670,10 +691,14 @@ export default function StorageTab({ onChanged } = {}) {
 
   const selectedIsMissing =
     selected?.kind === "game" && !selected.installed;
+  const title =
+    platform === "all"
+      ? "Игры и приложения"
+      : `${platformLabel(platform)} · содержимое`;
 
   return (
     <section
-      className="storage-pane"
+      className="storage-pane ps5-storage"
       aria-labelledby="storage-title"
       aria-busy={loading || Boolean(busy)}
     >
@@ -681,53 +706,40 @@ export default function StorageTab({ onChanged } = {}) {
         <span className="storage-stage-glow" />
       </div>
 
-      <header className="storage-hero">
-        <div className="storage-hero-copy">
-          <span className="storage-eyebrow">
-            <i aria-hidden="true" />
-            Библиотека Orbita
-          </span>
+      <header className="ps5-header">
+        <div className="ps5-header-copy">
+          <span className="ps5-kicker">Настройки · Накопитель</span>
           <h1 id="storage-title">Хранилище</h1>
           {loading && !items.length ? (
-            <p className="storage-sub is-loading">
+            <p className="ps5-sub is-loading">
               <span className="storage-spinner" aria-hidden="true" />
               Сканируем папки библиотеки…
             </p>
           ) : (
-            <p className="storage-sub">
+            <p className="ps5-sub">
               <strong>{formatBytes(totalBytes)}</strong>
-              <span>занято</span>
-              <i className="storage-sub-dot" aria-hidden="true" />
+              <span>занято библиотекой</span>
+              <i aria-hidden="true" />
               <span>
-                {pluralize(kindCounts.game, ["игра", "игры", "игр"])}
-              </span>
-              <i className="storage-sub-dot" aria-hidden="true" />
-              <span>
-                {pluralize(kindCounts.repack, [
-                  "репак",
-                  "репака",
-                  "репаков",
+                {pluralize(items.length, [
+                  "элемент",
+                  "элемента",
+                  "элементов",
                 ])}
               </span>
-              {kindCounts.download ? (
-                <>
-                  <i className="storage-sub-dot" aria-hidden="true" />
-                  <span>
-                    {pluralize(kindCounts.download, [
-                      "загрузка",
-                      "загрузки",
-                      "загрузок",
-                    ])}
-                  </span>
-                </>
-              ) : null}
             </p>
           )}
         </div>
-        <div className="storage-hero-side">
+        <div className="ps5-header-actions">
+          <span className="ps5-free-space">
+            <small>Свободно</small>
+            <strong>
+              {diskTotal > 0 ? formatBytes(diskFree) : "—"}
+            </strong>
+          </span>
           <button
             type="button"
-            className="storage-refresh"
+            className="ps5-refresh"
             onClick={() => load()}
             disabled={loading || Boolean(busy)}
             aria-label="Пересканировать папки библиотеки"
@@ -738,225 +750,208 @@ export default function StorageTab({ onChanged } = {}) {
             ) : (
               <Icon name="refresh" />
             )}
-            <span>{loading ? "Сканируем…" : "Обновить"}</span>
+            <span>{loading ? "Сканируем" : "Обновить"}</span>
           </button>
         </div>
       </header>
 
-      <section className="storage-usage" aria-label="Использование диска">
-        <div className="storage-usage-head">
-          <span className="storage-usage-label">
+      <section className="ps5-capacity" aria-label="Использование накопителя">
+        <div className="ps5-capacity-head">
+          <span className="ps5-capacity-label">
             <Icon name="drive" />
-            Использование диска
+            Использование накопителя
           </span>
-          <span className="storage-usage-total">
-            <span>занято</span>
-            <strong>{formatBytes(totalBytes)}</strong>
+          <span className="ps5-capacity-total">
+            {diskTotal > 0
+              ? `${formatBytes(usage.diskUsed)} из ${formatBytes(diskTotal)}`
+              : `${formatBytes(totalBytes)} в библиотеке`}
           </span>
         </div>
         <div
-          className={`storage-usage-track${
+          className={`ps5-bar${
             loading && !items.length ? " is-loading" : ""
           }`}
           role="img"
-          aria-label={`Занято ${formatBytes(totalBytes)}. ${usageLabel}`}
+          aria-label={`Занято ${formatBytes(
+            usage.diskUsed,
+          )}. ${usageLabel}`}
         >
           {loading && !items.length ? (
-            <span className="storage-usage-seg is-empty" />
-          ) : usage.length === 0 || totalBytes <= 0 ? (
-            <span className="storage-usage-seg is-empty" />
+            <span className="ps5-bar-seg is-empty" />
+          ) : usage.rows.every((row) => row.bytes <= 0) ? (
+            <span className="ps5-bar-seg is-empty" />
           ) : (
-            usage
-              .filter((entry) => entry.bytes > 0)
-              .map((entry) => (
+            usage.rows
+              .filter((row) => row.bytes > 0)
+              .map((row) => (
                 <span
-                  key={entry.id}
-                  className={`storage-usage-seg is-${entry.id}`}
-                  style={{ flexGrow: Math.max(entry.bytes, 0.001) }}
-                  title={`${entry.label}: ${formatBytes(
-                    entry.bytes,
-                  )} (${formatPercent(entry.percent)})`}
+                  key={row.id}
+                  className={`ps5-bar-seg is-${row.id}`}
+                  style={{
+                    flexGrow: Math.max(row.bytes, 0.001),
+                    background: row.id === "free" ? undefined : row.color,
+                  }}
+                  title={`${row.label}: ${formatBytes(
+                    row.bytes,
+                  )} (${formatPercent(row.percent)})`}
                 />
               ))
           )}
         </div>
-        <div className="storage-usage-legend">
-          {usage.length ? (
-            usage.map((entry) => (
-              <span
-                className={`storage-usage-key is-${entry.id}`}
-                key={entry.id}
-              >
-                <i aria-hidden="true" />
-                <b>{entry.label}</b>
-                <span>{formatBytes(entry.bytes)}</span>
-                <em>{formatPercent(entry.percent)}</em>
-              </span>
-            ))
-          ) : (
-            <span className="storage-usage-note">
-              Разбивка появится после сканирования
+        <div className="ps5-legend">
+          {usage.rows.map((row) => (
+            <span className="ps5-legend-item" key={row.id}>
+              <i
+                className={`ps5-legend-dot is-${row.id}`}
+                style={row.id === "free" ? undefined : { background: row.color }}
+                aria-hidden="true"
+              />
+              <span>{row.label}</span>
+              <strong>{formatBytes(row.bytes)}</strong>
+              {diskTotal > 0 ? (
+                <em>{formatPercent(row.percent)}</em>
+              ) : null}
             </span>
-          )}
-          <span className="storage-usage-legend-spacer" />
-          <span className="storage-usage-count">
-            {pluralize(items.length, ["элемент", "элемента", "элементов"])}
-          </span>
+          ))}
         </div>
       </section>
 
-      <div className="storage-toolbar">
-        <div className="storage-search">
-          <Icon name="search" />
-          <label className="storage-visually-hidden" htmlFor="storage-search">
-            Поиск по названию или пути
-          </label>
-          <input
-            id="storage-search"
-            type="search"
-            value={query}
-            autoComplete="off"
-            spellCheck="false"
-            placeholder="Поиск по названию или пути"
-            disabled={loading && !items.length}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape") {
-                event.preventDefault();
-                setQuery("");
-                event.currentTarget.blur();
-              }
-            }}
-          />
-          {query ? (
+      <section className="ps5-content" aria-label={title}>
+        <div className="ps5-content-head">
+          <div>
+            <span className="ps5-section-kicker">Содержимое</span>
+            <h2>{title}</h2>
+          </div>
+          <span className="ps5-content-meta">
+            {pluralize(visible.length, [
+              "элемент",
+              "элемента",
+              "элементов",
+            ])}{" "}
+            · {formatBytes(visibleBytes)}
+          </span>
+        </div>
+
+        <div className="ps5-toolbar">
+          <div
+            className="ps5-tabs"
+            role="group"
+            aria-label="Фильтр по платформе"
+          >
+            {PLATFORM_FILTERS.map((entry) => (
+              <button
+                key={entry.id}
+                type="button"
+                className={`ps5-tab${
+                  platform === entry.id ? " is-active" : ""
+                }`}
+                aria-pressed={platform === entry.id}
+                disabled={loading && !items.length}
+                onClick={() => setPlatform(entry.id)}
+              >
+                <span>{entry.label}</span>
+                <span className="ps5-tab-count">
+                  {counts[entry.id] || 0}
+                </span>
+              </button>
+            ))}
+          </div>
+
+          <div className="ps5-tools">
+            <label className="ps5-search" htmlFor="storage-search">
+              <Icon name="search" />
+              <input
+                id="storage-search"
+                ref={searchRef}
+                type="search"
+                value={query}
+                autoComplete="off"
+                spellCheck="false"
+                placeholder="Поиск"
+                disabled={loading && !items.length}
+                onChange={(event) => setQuery(event.target.value)}
+              />
+              {query ? (
+                <button
+                  type="button"
+                  className="ps5-search-clear"
+                  aria-label="Очистить поиск"
+                  onClick={() => setQuery("")}
+                >
+                  <Icon name="close" />
+                </button>
+              ) : null}
+            </label>
+
+            <div
+              className="ps5-sort"
+              role="group"
+              aria-label="Сортировка списка"
+            >
+              {SORTS.map((entry) => (
+                <button
+                  key={entry.id}
+                  type="button"
+                  className={sort === entry.id ? "is-active" : ""}
+                  aria-pressed={sort === entry.id}
+                  title={entry.hint}
+                  disabled={loading && !items.length}
+                  onClick={() => setSort(entry.id)}
+                >
+                  {entry.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {error && items.length ? (
+          <div className="ps5-alert" role="alert">
+            <Icon name="alert" />
+            <span>{error}</span>
             <button
               type="button"
-              className="storage-search-clear"
-              aria-label="Очистить поиск"
-              onClick={() => setQuery("")}
+              aria-label="Скрыть сообщение об ошибке"
+              onClick={() => setError("")}
             >
               <Icon name="close" />
             </button>
-          ) : null}
-        </div>
-
-        <div
-          className="storage-filter"
-          role="group"
-          aria-label="Фильтр по платформе"
-        >
-          {PLATFORM_FILTERS.map((entry) => (
-            <button
-              key={entry.id}
-              type="button"
-              aria-pressed={platform === entry.id}
-              disabled={loading && !items.length}
-              onClick={() => setPlatform(entry.id)}
-            >
-              <span>{entry.label}</span>
-              <span className="storage-filter-count">
-                {counts[entry.id] || 0}
-              </span>
-            </button>
-          ))}
-        </div>
-
-        <span className="storage-toolbar-spacer" />
-
-        <div
-          className="storage-sort"
-          role="group"
-          aria-label="Сортировка списка"
-        >
-          {SORTS.map((entry) => (
-            <button
-              key={entry.id}
-              type="button"
-              aria-pressed={sort === entry.id}
-              title={entry.hint}
-              disabled={loading && !items.length}
-              onClick={() => setSort(entry.id)}
-            >
-              {entry.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {error && items.length ? (
-        <div className="storage-alert is-error" role="alert">
-          <Icon name="alert" />
-          <span>{error}</span>
-          <button
-            type="button"
-            aria-label="Скрыть сообщение об ошибке"
-            onClick={() => setError("")}
-          >
-            <Icon name="close" />
-          </button>
-        </div>
-      ) : null}
-
-      <div className="storage-body">
-        <div className="storage-library">
-          <div className="storage-library-head">
-            <span>
-              {visible.length === items.length
-                ? pluralize(items.length, [
-                    "элемент",
-                    "элемента",
-                    "элементов",
-                  ])
-                : `Показано ${visible.length} из ${items.length}`}
-            </span>
-            <span>{formatBytes(visibleBytes)} в выборке</span>
           </div>
+        ) : null}
 
-          <div
-            className="storage-rail"
-            ref={railRef}
-            onWheel={onRailWheel}
-            role="region"
-            aria-label="Элементы хранилища"
-          >
-            {loading && !items.length ? (
-              <RailSkeleton />
-            ) : error && !items.length ? (
-              <div className="storage-state is-error" role="alert">
-                <span className="storage-state-icon is-danger">
-                  <Icon name="alert" />
-                </span>
-                <h3>Не удалось прочитать хранилище</h3>
-                <p>{error}</p>
+        <div className="ps5-list-wrap">
+          {loading && !items.length ? (
+            <ListSkeleton />
+          ) : error && !items.length ? (
+            <EmptyState
+              icon="alert"
+              title="Не удалось прочитать хранилище"
+              text={error}
+              action={
                 <button
                   type="button"
-                  className="storage-state-button"
+                  className="ps5-state-button"
                   onClick={() => load()}
                 >
                   Повторить
                 </button>
-              </div>
-            ) : !items.length ? (
-              <div className="storage-state">
-                <span className="storage-state-icon">
-                  <Icon name="drive" />
-                </span>
-                <h3>Хранилище пусто</h3>
-                <p>
-                  Orbita не нашла игры в папках библиотеки. Добавьте файлы в
-                  roms/, games/pc или games/ps4 — они появятся здесь.
-                </p>
-              </div>
-            ) : !visible.length ? (
-              <div className="storage-state">
-                <span className="storage-state-icon">
-                  <Icon name="search" />
-                </span>
-                <h3>Ничего не найдено</h3>
-                <p>Измените запрос или сбросьте фильтр платформы.</p>
+              }
+            />
+          ) : !items.length ? (
+            <EmptyState
+              icon="drive"
+              title="Хранилище пусто"
+              text="Orbita не нашла игры в папках библиотеки. Добавьте файлы в roms/, games/pc или games/ps4 — они появятся здесь."
+            />
+          ) : !visible.length ? (
+            <EmptyState
+              icon="search"
+              title="Ничего не найдено"
+              text="Измените запрос или сбросьте фильтр платформы."
+              action={
                 <button
                   type="button"
-                  className="storage-state-button"
+                  className="ps5-state-button"
                   onClick={() => {
                     setQuery("");
                     setPlatform("all");
@@ -964,280 +959,129 @@ export default function StorageTab({ onChanged } = {}) {
                 >
                   Сбросить фильтры
                 </button>
-              </div>
-            ) : (
-              <ul className="storage-rail-list">
-                {visible.map((item) => {
-                  const active = selected?.id === item.id;
-                  const flag = cardFlag(item);
-                  return (
-                    <li key={item.id} className="storage-rail-item">
-                      <button
-                        type="button"
-                        className={`storage-card ${platformClass(
-                          item.platform,
-                        )}${active ? " is-selected" : ""}`}
-                        aria-pressed={active}
-                        aria-label={`${item.title || "Без названия"}. ${platformLabel(
-                          item.platform,
-                        )}, ${formatBytes(item.size_bytes)}${
-                          item.manual ? ", добавлено вручную" : ""
-                        }${item.incomplete ? ", загрузка не завершена" : ""}`}
-                        ref={(node) => {
-                          if (node) cardRefs.current.set(item.id, node);
-                          else cardRefs.current.delete(item.id);
-                        }}
-                        onClick={() => setSelectedId(item.id)}
-                      >
-                        <span className="storage-card-visual">
-                          <StorageCover item={item} variant="card" />
-                          <span
-                            className="storage-card-shade"
-                            aria-hidden="true"
-                          />
-                          <span className="storage-card-badges">
-                            <span
-                              className={`storage-plat ${platformClass(
-                                item.platform,
-                              )}`}
-                            >
-                              <i aria-hidden="true" />
-                              {platformLabel(item.platform)}
-                            </span>
-                            {flag ? (
-                              <span
-                                className={`storage-flag is-${flag.tone}`}
-                              >
-                                {flag.label}
-                              </span>
-                            ) : null}
-                          </span>
-                        </span>
-                        <span className="storage-card-title">
-                          {item.title || "Без названия"}
-                        </span>
-                        <span className="storage-card-sub">
-                          <span>{formatBytes(item.size_bytes)}</span>
-                          <span
-                            className="storage-card-dot"
-                            aria-hidden="true"
-                          />
-                          <span>
-                            {item.file_count
-                              ? pluralFiles(item.file_count)
-                              : KIND_LABELS[item.kind] || "Элемент"}
-                          </span>
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
-
-          <div className="storage-keyhints" aria-hidden="true">
-            <span>
-              <kbd className="storage-kbd">←</kbd>
-              <kbd className="storage-kbd">→</kbd>
-              выбор
-            </span>
-            <span>
-              <kbd className="storage-kbd">Enter</kbd>
-              действия
-            </span>
-            <span>
-              <kbd className="storage-kbd">Esc</kbd>
-              назад
-            </span>
-            <span className="storage-keyhints-spacer" />
-            <span>Колесо мыши — прокрутка</span>
-          </div>
-        </div>
-
-        <aside className="storage-detail" aria-label="Сведения об элементе">
-          {loading && !items.length ? (
-            <DetailSkeleton />
-          ) : selected ? (
-            <>
-              <div
-                className={`storage-detail-hero ${platformClass(
-                  selected.platform,
-                )}`}
-              >
-                <span className="storage-detail-hero-glow" aria-hidden="true" />
-                <span className="storage-detail-watermark" aria-hidden="true">
-                  {platformLabel(selected.platform)}
-                </span>
-                <span className="storage-detail-poster">
-                  <StorageCover item={selected} variant="poster" />
-                </span>
-                <div className="storage-detail-hero-copy">
-                  <span className="storage-detail-kicker">
-                    Выбрано на диске
-                  </span>
-                  <h2 title={selected.title}>
-                    {selected.title || "Без названия"}
-                  </h2>
-                  <span className="storage-detail-hero-meta">
-                    <strong>{formatBytes(selected.size_bytes)}</strong>
-                    <i aria-hidden="true" />
-                    <span>{pluralFiles(selected.file_count)}</span>
-                  </span>
-                </div>
-              </div>
-
-              <div className="storage-detail-body">
-                <div className="storage-detail-tags">
-                  <span
-                    className={`storage-plat ${platformClass(
-                      selected.platform,
-                    )}`}
-                  >
-                    <i aria-hidden="true" />
-                    {platformLabel(selected.platform)}
-                  </span>
-                  <span className="storage-flag is-kind">
-                    {KIND_LABELS[selected.kind] || "Элемент"}
-                  </span>
-                  {selected.manual ? (
-                    <span className="storage-flag is-manual">вручную</span>
-                  ) : null}
-                  {selected.incomplete ? (
-                    <span className="storage-flag is-warn">
-                      не завершено
-                    </span>
-                  ) : null}
-                  {selectedIsMissing ? (
-                    <span className="storage-flag is-warn">нет файла</span>
-                  ) : null}
-                </div>
-
-                <dl className="storage-facts">
-                  <div className="storage-fact">
-                    <dt>Тип</dt>
-                    <dd>{KIND_LABELS[selected.kind] || "Элемент"}</dd>
-                  </div>
-                  <div className="storage-fact">
-                    <dt>Файлов</dt>
-                    <dd>{Number(selected.file_count) || 0}</dd>
-                  </div>
-                  <div className="storage-fact">
-                    <dt>Запись</dt>
-                    <dd>{selected.manual ? "Вручную" : "Библиотека"}</dd>
-                  </div>
-                  <div className="storage-fact">
-                    <dt>Состояние</dt>
-                    <dd
-                      className={
-                        selected.incomplete || selectedIsMissing
-                          ? "is-warn"
-                          : undefined
-                      }
+              }
+            />
+          ) : (
+            <ul
+              className="ps5-list"
+              role="listbox"
+              aria-label={title}
+            >
+              {visible.map((item) => {
+                const active = selected?.id === item.id;
+                const flag = cardFlag(item);
+                return (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      className={`ps5-row${active ? " is-selected" : ""}`}
+                      ref={(node) => {
+                        if (node) rowRefs.current.set(item.id, node);
+                        else rowRefs.current.delete(item.id);
+                      }}
+                      onClick={() => setSelectedId(item.id)}
+                      onDoubleClick={() => openConfirm(item)}
                     >
-                      {selected.incomplete
-                        ? "Не завершено"
-                        : selectedIsMissing
-                          ? "Нет файла"
-                          : "На диске"}
-                    </dd>
-                  </div>
-                </dl>
+                      <span className="ps5-row-cover">
+                        <StorageCover item={item} variant="row" />
+                      </span>
+                      <span className="ps5-row-copy">
+                        <span className="ps5-row-titleline">
+                          <span className="ps5-row-title">
+                            {item.title || "Без названия"}
+                          </span>
+                          {flag ? (
+                            <span
+                              className={`ps5-flag is-${flag.tone}`}
+                            >
+                              {flag.label}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="ps5-row-meta">
+                          <span>{platformLabel(item.platform)}</span>
+                          <i aria-hidden="true" />
+                          <span>
+                            {KIND_LABELS[item.kind] || "Элемент"}
+                          </span>
+                          <i aria-hidden="true" />
+                          <span>{pluralFiles(item.file_count)}</span>
+                        </span>
+                      </span>
+                      <span className="ps5-row-size">
+                        {formatBytes(item.size_bytes)}
+                      </span>
+                      <span className="ps5-row-chevron" aria-hidden="true">
+                        <Icon name="chevron" />
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </section>
 
-                <div className="storage-detail-path">
-                  <span>Путь</span>
-                  <code title={selected.path}>
-                    {selected.path || "Путь не указан"}
-                  </code>
-                </div>
-
-                <div className="storage-detail-path is-root">
-                  <span>Раздел</span>
-                  <code title={selected.root}>
-                    {selected.root || "Не указан"}
-                  </code>
-                </div>
-
-                {selected.incomplete ? (
-                  <p className="storage-detail-note is-warn">
-                    <Icon name="alert" />
-                    Загрузка не завершена — файлы могут быть неполными.
-                  </p>
-                ) : null}
-
-                {selectedIsMissing ? (
-                  <p className="storage-detail-note is-warn">
-                    <Icon name="alert" />
-                    Файл запуска не найден на диске.
-                  </p>
-                ) : null}
-
-                {selected.manual ? (
-                  <p className="storage-detail-note">
-                    <Icon name="eject" />
-                    Запись можно убрать, не удаляя файлы с диска.
-                  </p>
-                ) : null}
-              </div>
-
-              <div className="storage-detail-actions">
-                {selected.manual ? (
-                  <button
-                    type="button"
-                    className="storage-action"
-                    disabled={Boolean(busy)}
-                    onClick={() => openConfirm(selected)}
-                  >
-                    <Icon name="eject" />
-                    Убрать из библиотеки
-                  </button>
-                ) : null}
+      <footer className="ps5-footer">
+        {selected ? (
+          <div className="ps5-selection">
+            <div className="ps5-selection-main">
+              <span className="ps5-selection-label">Выбрано</span>
+              <strong>{selected.title || "Без названия"}</strong>
+              <span className="ps5-selection-meta">
+                {platformLabel(selected.platform)} ·{" "}
+                {formatBytes(selected.size_bytes)} ·{" "}
+                {pluralFiles(selected.file_count)}
+                {selectedIsMissing ? " · файл не найден" : ""}
+              </span>
+              <code title={selected.path}>{selected.path}</code>
+            </div>
+            <div className="ps5-selection-actions">
+              {selected.manual ? (
                 <button
                   type="button"
-                  className="storage-action is-danger"
+                  className="ps5-action"
                   disabled={Boolean(busy)}
                   onClick={() => openConfirm(selected)}
                 >
-                  <Icon name="trash" />
-                  Удалить с диска
+                  <Icon name="eject" />
+                  Убрать из библиотеки
                 </button>
-                <p className="storage-detail-hint">
-                  {selected.manual
-                    ? "Файлы сохранятся, если убрать только запись."
-                    : "Удаление файлов нельзя отменить."}
-                </p>
-              </div>
-            </>
-          ) : (
-            <div className="storage-detail-empty">
-              <span className="storage-state-icon">
-                <Icon name="drive" />
-              </span>
-              <h3>{items.length ? "Выберите элемент" : "Пока пусто"}</h3>
-              <p>
-                {items.length
-                  ? "Здесь появятся размер, путь и действия с файлами."
-                  : "Добавьте игры в папки библиотеки, чтобы управлять ими."}
-              </p>
+              ) : null}
+              <button
+                type="button"
+                className="ps5-action is-danger"
+                disabled={Boolean(busy)}
+                onClick={() => openConfirm(selected)}
+              >
+                <Icon name="trash" />
+                Удалить с диска
+              </button>
             </div>
-          )}
-        </aside>
-      </div>
-
-      <footer className="storage-roots">
-        <span className="storage-roots-label">
-          <Icon name="drive" />
-          Папки библиотеки
-        </span>
-        {roots.length ? (
-          roots.map((root) => (
-            <code className="storage-root-chip" key={root} title={root}>
-              {root}
-            </code>
-          ))
+          </div>
         ) : (
-          <span className="storage-roots-empty">не найдены</span>
+          <span className="ps5-selection-empty">
+            Выберите игру, чтобы увидеть размер и действия.
+          </span>
         )}
+        <div className="ps5-keyhints" aria-hidden="true">
+          <span>
+            <kbd className="storage-kbd">↑</kbd>
+            <kbd className="storage-kbd">↓</kbd>
+            выбор
+          </span>
+          <span>
+            <kbd className="storage-kbd">Enter</kbd>
+            действия
+          </span>
+          <span>
+            <kbd className="storage-kbd">/</kbd>
+            поиск
+          </span>
+        </div>
       </footer>
 
       {dialogOpen

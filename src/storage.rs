@@ -75,6 +75,10 @@ pub struct StorageReport {
     pub items: Vec<StorageItem>,
     pub total_bytes: u64,
     pub roots: Vec<String>,
+    /// Capacity of the disk that stores the main PC library.
+    pub disk_total_bytes: u64,
+    /// Free space on that disk.
+    pub disk_free_bytes: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -139,6 +143,16 @@ pub fn scan(nes_dirs: &[PathBuf]) -> StorageReport {
             .then_with(|| left.id.cmp(&right.id))
     });
     let total_bytes = items.iter().map(|item| item.size_bytes).sum();
+    let disk_root = roots.iter().max_by_key(|entry| {
+        items
+            .iter()
+            .filter(|item| Path::new(&item.root).starts_with(&entry.path))
+            .map(|item| item.size_bytes)
+            .sum::<u64>()
+    });
+    let (disk_total_bytes, disk_free_bytes) = disk_root
+        .map(|entry| disk_space(&entry.path))
+        .unwrap_or((0, 0));
 
     StorageReport {
         items,
@@ -147,7 +161,31 @@ pub fn scan(nes_dirs: &[PathBuf]) -> StorageReport {
             .iter()
             .map(|entry| entry.path.display().to_string())
             .collect(),
+        disk_total_bytes,
+        disk_free_bytes,
     }
+}
+
+#[cfg(unix)]
+fn disk_space(path: &Path) -> (u64, u64) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return (0, 0);
+    };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return (0, 0);
+    }
+    let total = (stat.f_blocks as u64).saturating_mul(stat.f_frsize as u64);
+    let free = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    (total, free)
+}
+
+#[cfg(not(unix))]
+fn disk_space(_path: &Path) -> (u64, u64) {
+    (0, 0)
 }
 
 /// Recursive size in bytes and number of regular files. Symlinks are skipped.

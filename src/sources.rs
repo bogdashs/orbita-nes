@@ -5,6 +5,7 @@
 //! enabled sources contribute games to the combined catalog.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
@@ -57,6 +58,7 @@ pub struct SourceGame {
     pub title: String,
     pub platform: Platform,
     pub magnet: Option<String>,
+    pub download_uri: Option<String>,
     pub file_size: String,
     pub upload_date: Option<String>,
 }
@@ -74,7 +76,13 @@ struct HydraDownload {
     #[serde(default)]
     platform: Option<String>,
     #[serde(default)]
-    uris: Vec<String>,
+    uris: Vec<Value>,
+    #[serde(default)]
+    links: Vec<Value>,
+    #[serde(default)]
+    url: Option<Value>,
+    #[serde(default)]
+    magnet: Option<Value>,
     #[serde(default, rename = "fileSize")]
     file_size: Option<Value>,
     #[serde(default, rename = "uploadDate")]
@@ -261,15 +269,13 @@ fn games_from_manifest(source: &SourceEntry, manifest: &HydraManifest) -> Vec<So
                 return None;
             }
             let platform = infer_platform(download.platform.as_deref(), title);
-            let magnet = download
-                .uris
+            let uris = collect_uris(download);
+            let magnet = uris
                 .iter()
                 .find(|uri| uri.to_ascii_lowercase().starts_with("magnet:"))
                 .cloned();
-            let id_key = magnet
-                .as_deref()
-                .or_else(|| download.uris.first().map(String::as_str))
-                .unwrap_or(title);
+            let download_uri = magnet.clone().or_else(|| uris.first().cloned());
+            let id_key = download_uri.as_deref().unwrap_or(title);
             let display_title = clean_source_title(title);
             Some(SourceGame {
                 id: source_game_id(&source.id, title, id_key),
@@ -282,11 +288,56 @@ fn games_from_manifest(source: &SourceEntry, manifest: &HydraManifest) -> Vec<So
                 },
                 platform,
                 magnet,
+                download_uri,
                 file_size: value_string(download.file_size.as_ref()).unwrap_or_default(),
                 upload_date: value_string(download.upload_date.as_ref()),
             })
         })
         .collect()
+}
+
+fn collect_uris(download: &HydraDownload) -> Vec<String> {
+    let mut uris = Vec::new();
+    for value in download.uris.iter().chain(download.links.iter()) {
+        if let Some(uri) = uri_string(value) {
+            uris.push(uri);
+        }
+    }
+    if let Some(value) = download.url.as_ref() {
+        if let Some(uri) = uri_string(value) {
+            uris.push(uri);
+        }
+    }
+    if let Some(value) = download.magnet.as_ref() {
+        if let Some(uri) = uri_string(value) {
+            if uri.starts_with("magnet:") || uri.contains("://") {
+                uris.push(uri);
+            } else {
+                uris.push(format!("magnet:?xt=urn:btih:{uri}"));
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    uris.retain(|uri| seen.insert(uri.clone()));
+    uris
+}
+
+fn uri_string(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(value) => value.clone(),
+        Value::Object(map) => map
+            .get("uri")
+            .or_else(|| map.get("url"))
+            .and_then(Value::as_str)?
+            .to_string(),
+        _ => return None,
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
 }
 
 pub fn infer_platform(explicit: Option<&str>, title: &str) -> Platform {
@@ -589,6 +640,33 @@ mod manifest_tests {
             games_count: 0,
             last_updated: String::new(),
         }
+    }
+
+    #[test]
+    fn hydra_manifest_accepts_http_and_object_links() {
+        let manifest: HydraManifest = serde_json::from_str(
+            r#"{
+              "name": "Links",
+              "downloads": [
+                {"title":"HTTP Game","uris":["https://example.com/game.zip"],"fileSize":"1 GB"},
+                {"title":"Object Game","uris":[{"uri":"magnet:?xt=urn:btih:object"}],"fileSize":"2 GB"},
+                {"title":"Links Field","links":["https://example.com/links.zip"],"fileSize":"3 GB"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let games = games_from_manifest(&source(), &manifest);
+        assert_eq!(games.len(), 3);
+        assert_eq!(
+            games[0].download_uri.as_deref(),
+            Some("https://example.com/game.zip")
+        );
+        assert!(games[0].magnet.is_none());
+        assert!(games[1].magnet.is_some());
+        assert_eq!(
+            games[2].download_uri.as_deref(),
+            Some("https://example.com/links.zip")
+        );
     }
 
     #[test]

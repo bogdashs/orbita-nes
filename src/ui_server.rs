@@ -878,6 +878,7 @@ fn source_game_json(game: &sources::SourceGame) -> Value {
         "source_id": game.source_id,
         "source_name": game.source_name,
         "magnet": game.magnet,
+        "download_uri": game.download_uri,
         "file_size": game.file_size,
         "upload_date": game.upload_date,
     })
@@ -1005,97 +1006,159 @@ fn query_param(url: &str, key: &str) -> Option<String> {
 }
 
 fn store_payload(state: &AppState) -> Value {
-    let runtime = state.store.lock().unwrap();
-    let items: Vec<Value> = store::CATALOG
-        .iter()
-        .enumerate()
-        .map(|(index, game)| {
-            let (status, progress, error, installed, cover, cover_http, game_id) =
-                match runtime.status.get(index) {
-                    Some(ItemStatus::Installed(path)) => {
-                        let info = games::parse_info(path).ok();
-                        let cache = info.as_ref().map(games::cover_cache_path);
-                        let cover = cache
-                            .as_ref()
-                            .filter(|cache| cache.exists())
-                            .and_then(|cache| file_url(cache))
-                            .map(Value::String)
-                            .unwrap_or(Value::Null);
-                        let cover_http = info
-                            .as_ref()
-                            .filter(|info| games::cover_cache_path(info).exists())
-                            .map(|info| Value::String(format!("/api/cover/{}", info.id)))
-                            .unwrap_or(Value::Null);
-                        let game_id = info.as_ref().map(|info| info.id.clone());
-                        (
-                            "installed",
-                            1.0f32,
+    let (mut items, active) = {
+        let runtime = state.store.lock().unwrap();
+        let items: Vec<Value> = store::CATALOG
+            .iter()
+            .enumerate()
+            .map(|(index, game)| {
+                let (status, progress, error, installed, cover, cover_http, game_id) =
+                    match runtime.status.get(index) {
+                        Some(ItemStatus::Installed(path)) => {
+                            let info = games::parse_info(path).ok();
+                            let cache = info.as_ref().map(games::cover_cache_path);
+                            let cover = cache
+                                .as_ref()
+                                .filter(|cache| cache.exists())
+                                .and_then(|cache| file_url(cache))
+                                .map(Value::String)
+                                .unwrap_or(Value::Null);
+                            let cover_http = info
+                                .as_ref()
+                                .filter(|info| games::cover_cache_path(info).exists())
+                                .map(|info| Value::String(format!("/api/cover/{}", info.id)))
+                                .unwrap_or(Value::Null);
+                            let game_id = info.as_ref().map(|info| info.id.clone());
+                            (
+                                "installed",
+                                1.0f32,
+                                Value::Null,
+                                true,
+                                cover,
+                                cover_http,
+                                game_id,
+                            )
+                        }
+                        Some(ItemStatus::Downloading { received, total }) => {
+                            let total = (*total).max(1);
+                            (
+                                "downloading",
+                                (*received as f32 / total as f32).clamp(0.0, 1.0),
+                                Value::Null,
+                                false,
+                                Value::Null,
+                                Value::Null,
+                                None,
+                            )
+                        }
+                        Some(ItemStatus::Failed(message)) => (
+                            "failed",
+                            0.0,
+                            Value::String(message.clone()),
+                            false,
                             Value::Null,
-                            true,
-                            cover,
-                            cover_http,
-                            game_id,
-                        )
-                    }
-                    Some(ItemStatus::Downloading { received, total }) => {
-                        let total = (*total).max(1);
-                        (
-                            "downloading",
-                            (*received as f32 / total as f32).clamp(0.0, 1.0),
+                            Value::Null,
+                            None,
+                        ),
+                        _ => (
+                            "ready",
+                            0.0,
                             Value::Null,
                             false,
                             Value::Null,
                             Value::Null,
                             None,
-                        )
-                    }
-                    Some(ItemStatus::Failed(message)) => (
-                        "failed",
-                        0.0,
-                        Value::String(message.clone()),
-                        false,
-                        Value::Null,
-                        Value::Null,
-                        None,
-                    ),
-                    _ => (
-                        "ready",
-                        0.0,
-                        Value::Null,
-                        false,
-                        Value::Null,
-                        Value::Null,
-                        None,
-                    ),
-                };
-            json!({
-                "id": game.id,
-                "title": game.title,
-                "platform": "nes",
-                "platform_label": "NES",
-                "unverified": false,
-                "manual": false,
-                "author": game.author,
-                "genre": game.genre,
-                "players": game.players,
-                "description": game.description,
-                "file": game.file,
-                "mapper": game.mapper,
-                "size": store::size_label(game.size),
-                "accent": [game.accent.0, game.accent.1, game.accent.2],
-                "status": status,
-                "progress": progress,
-                "error": error,
-                "installed": installed,
-                "cover": cover,
-                "cover_http": cover_http,
-                "game_id": game_id,
+                        ),
+                    };
+                json!({
+                    "id": game.id,
+                    "title": game.title,
+                    "platform": "nes",
+                    "platform_label": "NES",
+                    "unverified": false,
+                    "manual": false,
+                    "remote": false,
+                    "author": game.author,
+                    "genre": game.genre,
+                    "players": game.players,
+                    "description": game.description,
+                    "file": game.file,
+                    "mapper": game.mapper,
+                    "size": store::size_label(game.size),
+                    "accent": [game.accent.0, game.accent.1, game.accent.2],
+                    "status": status,
+                    "progress": progress,
+                    "error": error,
+                    "installed": installed,
+                    "cover": cover,
+                    "cover_http": cover_http,
+                    "game_id": game_id,
+                })
             })
-        })
+            .collect();
+        (items, runtime.active)
+    };
+
+    let local = state.games.lock().unwrap();
+    let sources = state.sources.lock().unwrap();
+    let mut seen_titles: HashSet<String> = local
+        .iter()
+        .map(|game| catalog_title_key(&game.title))
         .collect();
+    for game in store::CATALOG {
+        seen_titles.insert(catalog_title_key(game.title));
+    }
+    let mut remote: Vec<&sources::SourceGame> = sources
+        .games
+        .iter()
+        .filter(|game| seen_titles.insert(catalog_title_key(&game.title)))
+        .collect();
+    remote.sort_by_key(|game| game.title.to_lowercase());
+    let mut combined: Vec<Value> = remote.into_iter().map(source_store_item_json).collect();
+    combined.append(&mut items);
+
     json!({
-        "items": items,
-        "active": runtime.active,
+        "items": combined,
+        "active": active,
+    })
+}
+
+fn source_store_item_json(game: &sources::SourceGame) -> Value {
+    let size = if game.file_size.trim().is_empty() {
+        "—".to_string()
+    } else {
+        game.file_size.clone()
+    };
+    let description = format!("Игра из источника «{}».", game.source_name);
+    json!({
+        "id": game.id,
+        "title": game.title,
+        "platform": game.platform.as_str(),
+        "platform_label": game.platform.label(),
+        "unverified": false,
+        "manual": false,
+        "remote": true,
+        "author": game.source_name,
+        "genre": "Источник",
+        "players": "",
+        "description": description,
+        "file": "",
+        "mapper": "",
+        "size": size,
+        "accent": [105, 145, 225],
+        "status": "remote",
+        "progress": 0.0,
+        "error": Value::Null,
+        "installed": false,
+        "cover": Value::Null,
+        "cover_http": Value::Null,
+        "game_id": Value::Null,
+        "source_id": game.source_id,
+        "source_name": game.source_name,
+        "magnet": game.magnet,
+        "download_uri": game.download_uri,
+        "file_size": game.file_size,
+        "upload_date": game.upload_date,
     })
 }
 

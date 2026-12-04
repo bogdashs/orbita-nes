@@ -41,6 +41,10 @@ function platformLabel(platform) {
   return PLATFORM_LABELS[platform] || "NES";
 }
 
+function sourceLink(item) {
+  return item?.download_uri || item?.magnet || null;
+}
+
 function platformMeta(item, tab) {
   const platform = platformLabel(item?.platform);
   if (tab === "catalog") {
@@ -528,7 +532,10 @@ function Menu({
           <div className="menu-note">
             <p>{item.description}</p>
             <span>
-              {item.author} · {item.genre} · только freeware / homebrew
+              {item.author} · {item.genre}
+              {item.remote
+                ? " · ссылка из источника"
+                : " · только freeware / homebrew"}
             </span>
           </div>
         ) : null}
@@ -1583,13 +1590,18 @@ export default function App() {
 
   const copyMagnet = useCallback(
     async (game) => {
-      if (!game?.magnet) {
-        showToast("У этой игры нет magnet-ссылки");
+      const link = sourceLink(game);
+      if (!link) {
+        showToast("У этой игры нет ссылки для скачивания");
         return;
       }
-      const copied = await copyToClipboard(game.magnet);
+      const copied = await copyToClipboard(link);
       showToast(
-        copied ? "Magnet-ссылка скопирована" : "Не удалось скопировать ссылку",
+        copied
+          ? game.magnet
+            ? "Magnet-ссылка скопирована"
+            : "Ссылка скопирована"
+          : "Не удалось скопировать ссылку",
       );
     },
     [showToast],
@@ -1665,6 +1677,10 @@ export default function App() {
       return;
     }
     if (tab === "catalog" && selectedItem) {
+      if (selectedItem.remote) {
+        copyMagnet(selectedItem);
+        return;
+      }
       if (selectedItem.status === "installed") {
         if (selectedItem.game_id || selectedItem.file) {
           launch({
@@ -1986,6 +2002,15 @@ export default function App() {
 
   const catalogAction = (() => {
     if (!selectedItem) return null;
+    if (selectedItem.remote) {
+      const link = sourceLink(selectedItem);
+      return {
+        label: link ? "Скачать" : "Нет ссылки",
+        disabled: !link,
+        icon: <DownloadIcon />,
+        action: () => copyMagnet(selectedItem),
+      };
+    }
     if (selectedItem.status === "downloading") {
       return {
         label: `Загрузка ${Math.round(selectedItem.progress * 100)}%`,
@@ -2095,10 +2120,10 @@ export default function App() {
                     selectedGame?.remote ? (
                       <Cta
                         onClick={() => copyMagnet(selectedGame)}
-                        disabled={busy || !selectedGame.magnet}
+                        disabled={busy || !sourceLink(selectedGame)}
                         icon={<DownloadIcon />}
                       >
-                        {selectedGame.magnet ? "Скачать" : "Нет ссылки"}
+                        {sourceLink(selectedGame) ? "Скачать" : "Нет ссылки"}
                       </Cta>
                     ) : (
                       <Cta

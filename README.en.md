@@ -139,9 +139,10 @@ Settings → Sources accepts Hydra Launcher JSON sources:
 `NES` / `Dendy` / `Famicom` tags in the title, otherwise treating the game as
 PC. Sources are stored in `~/.config/orbita/sources.json`; downloaded manifests
 are cached in `~/.cache/orbita/sources/<id>.json`. Games from enabled sources
-appear in the combined library and search immediately; titles that already exist
-locally are not duplicated. For a remote game, Download copies the first magnet
-URI to the clipboard.
+appear in the combined library, catalog and search immediately; titles that
+already exist locally are not duplicated. In the catalog, a source game has a
+Download button that copies the first URI from `uris` — both `magnet:` and
+regular `http(s)://` links are supported.
 
 If the source host has a bot check, download the manifest manually and paste its
 contents into the source field, or use the "From JSON file" button. Local JSON

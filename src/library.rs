@@ -564,6 +564,9 @@ fn insert_pc_installer(
     setup: &Path,
     entries: &mut HashMap<(Platform, String), GameInfo>,
 ) {
+    if dir.join(".orbita-installed").exists() {
+        return;
+    }
     let incomplete = is_incomplete_launch(dir, setup);
     let game = GameInfo {
         id: id_for(setup),
@@ -1067,9 +1070,12 @@ fn import_wine_games() {
     }
     let library_roots = pc_dirs();
     let mut manual = load_manual();
+    let games_before = manual.games.len();
+    manual.games.retain(|entry| !is_system_client_entry(entry));
+    let mut changed = manual.games.len() != games_before;
     let ignored_before = manual.ignored_wine.len();
     manual.ignored_wine.retain(|path| Path::new(path).exists());
-    let mut changed = manual.ignored_wine.len() != ignored_before;
+    changed |= manual.ignored_wine.len() != ignored_before;
     let mut seen_paths: HashSet<String> = manual
         .games
         .iter()
@@ -1093,6 +1099,7 @@ fn import_wine_games() {
                 }
                 let lower_title = title.to_ascii_lowercase();
                 if lower_title == "wine"
+                    || lower_title == "steam"
                     || lower_title.contains("wine mono")
                     || lower_title.contains("wine gecko")
                     || lower_title.contains("vcredist")
@@ -1218,6 +1225,15 @@ fn import_prefix_folder_games(
                         | "reference assemblies"
                         | "uninstall"
                         | "temp"
+                        | "steam"
+                        | "steamworks"
+                        | "steamvr"
+                        | "steamcmd"
+                        | "epic games"
+                        | "gog galaxy"
+                        | "battle.net"
+                        | "ubisoft"
+                        | "ea games"
                 )
             {
                 continue;
@@ -1260,6 +1276,16 @@ fn import_prefix_folder_games(
             *changed = true;
         }
     }
+}
+
+fn is_system_client_entry(entry: &ManualEntry) -> bool {
+    let title = entry.title.trim().to_ascii_lowercase();
+    let path = entry.path.replace('\\', "/").to_ascii_lowercase();
+    title == "steam"
+        || path.ends_with("/steam/steam.exe")
+        || path.contains("/steam/steamwebhelper")
+        || path.contains("/epic games/launcher")
+        || path.contains("/gog galaxy/")
 }
 
 fn install_results_dir() -> PathBuf {

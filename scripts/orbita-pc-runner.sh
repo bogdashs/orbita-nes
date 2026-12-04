@@ -143,6 +143,7 @@ find_main_exe() {
 
 move_installed_games() {
     MOVE_FAILED=0
+    MOVED=0
     [ -d "$GAMES_DIR" ] || mkdir -p "$GAMES_DIR"
     for root in \
         "$WINE_PREFIX/drive_c/Games" \
@@ -164,6 +165,8 @@ move_installed_games() {
                 suffix=$((suffix + 1))
             done
             if mv "$child" "$target" 2>/dev/null; then
+                MOVED=$((MOVED + 1))
+                touch "$target/.orbita-source-complete" 2>/dev/null || true
                 echo "Orbita: moved installed game $child -> $target" >&2
             else
                 echo "Orbita: cannot move installed game $child" >&2
@@ -250,6 +253,9 @@ if [ "$INSTALLER" = "1" ]; then
     fi
     collect_z_installs
     move_installed_games
+    if [ "${MOVE_FAILED:-0}" = "0" ] && { [ "${MOVED:-0}" -gt 0 ] || [ -s "${RESULT_FILE:-}" ]; }; then
+        touch "$GAME_DIR/.orbita-installed" 2>/dev/null || true
+    fi
     if [ "${MOVE_FAILED:-0}" = "1" ]; then
         echo "Orbita: keeping temporary prefix because a game could not be moved: $TEMP_ROOT" >&2
     else

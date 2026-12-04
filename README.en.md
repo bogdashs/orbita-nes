@@ -18,6 +18,9 @@ is **Orbita**; the folder and binary name remain `emdendi`.
 - Headless mode for tests, PNG screenshots and WAV recording.
 - **Orbita UI**: a full-screen library with covers, an animated background,
   crossfades and a carousel; a catalog of free homebrew games with downloads.
+- Search across the library and catalog, lazy cover generation and pagination
+  for large ROM collections.
+- Battery-backed `.sav` saves with autosave.
 - Keyboard, mouse and gamepad controls (DualShock 4 and other
   GameController-compatible devices).
 
@@ -127,6 +130,30 @@ Downloads run in the background into `roms/` (or
 the game appears in the library immediately. Covers are cached in
 `~/.cache/emdendi/covers/`.
 
+## Saves, settings and cleanup
+
+- Battery-backed saves work for cartridges with a battery. Files live in
+  `~/.local/share/emdendi/saves/<rom>-<hash>.sav`; override the directory with
+  `EMDENDI_SAVE_DIR`.
+- Autosave runs every 30 seconds and on exit.
+- The Sound and Fullscreen toggles are stored in
+  `~/.config/emdendi/settings.json` (`XDG_CONFIG_HOME` / `EMDENDI_CONFIG_DIR`
+  are honored) and restored on the next launch.
+- Save states (instant snapshots) are not implemented yet.
+
+Invalid, truncated and unsupported-mapper ROMs are automatically excluded from
+the library. Move them to quarantine without deleting:
+
+```bash
+cargo run --release -- --cleanup-roms
+```
+
+Quarantine: `~/.local/share/emdendi/quarantine`. For custom folders:
+
+```bash
+cargo run --release -- --cleanup-roms --library-dir /path/to/roms
+```
+
 ## Headless mode
 
 ```bash
@@ -156,7 +183,8 @@ including unofficial opcodes.
 src/
   main.rs              SDL2 game window, input, frame loop
   ui_server.rs         local HTTP API and React window launcher
-  games.rs             ROM scanning, covers
+  games.rs             ROM scanning, covers, cleanup
+  saves.rs             battery-save paths and storage
   store.rs             freeware catalog and downloads
   audio.rs             rodio stream and ring buffer
   headless.rs          frame runner + PNG/WAV
@@ -183,7 +211,7 @@ game window.
 
 - NTSC 60 Hz only; Dendy/PAL 50 Hz mode is not implemented yet.
 - No DMC channel, MMC3 or other mappers.
-- No save states or battery-backed saves.
+- No save states; battery-backed `.sav` saves are supported.
 - Exact mid-scanline effects and some blargg PPU/APU timings may differ.
 
 ## ROMs

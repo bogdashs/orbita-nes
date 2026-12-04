@@ -5,9 +5,11 @@ pub mod cpu;
 pub mod input;
 pub mod ppu;
 
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::nes::bus::Bus;
 use crate::nes::cartridge::Cartridge;
@@ -33,6 +35,41 @@ impl Nes {
 
     pub fn from_rom(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self::new(Cartridge::from_rom(path)?))
+    }
+
+    pub fn has_battery(&self) -> bool {
+        self.bus.cart.battery
+    }
+
+    /// Load battery-backed PRG RAM (`.sav`) if the cartridge has a battery.
+    pub fn load_battery(&mut self, path: &Path) -> Result<()> {
+        if !self.has_battery() {
+            return Ok(());
+        }
+        let data = match fs::read(path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("read save {}", path.display()))
+            }
+        };
+        let ram = self.bus.cart.prg_ram_mut();
+        let length = ram.len().min(data.len());
+        ram[..length].copy_from_slice(&data[..length]);
+        Ok(())
+    }
+
+    /// Persist battery-backed PRG RAM (`.sav`).
+    pub fn save_battery(&self, path: &Path) -> Result<()> {
+        if !self.has_battery() {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create save directory {}", parent.display()))?;
+        }
+        fs::write(path, self.bus.cart.prg_ram())
+            .with_context(|| format!("write save {}", path.display()))
     }
 
     pub fn reset(&mut self) {

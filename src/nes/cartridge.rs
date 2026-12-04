@@ -179,6 +179,14 @@ impl Cartridge {
         })
     }
 
+    pub fn prg_ram(&self) -> &[u8] {
+        &self.prg_ram
+    }
+
+    pub fn prg_ram_mut(&mut self) -> &mut [u8] {
+        &mut self.prg_ram
+    }
+
     #[inline]
     pub fn cpu_read(&mut self, addr: u16) -> u8 {
         if (0x6000..0x8000).contains(&addr) {

@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use rust_embed::RustEmbed;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
@@ -36,6 +36,14 @@ struct StoreRuntime {
     active: Option<usize>,
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct PersistedSettings {
+    #[serde(default)]
+    mute: bool,
+    #[serde(default)]
+    fullscreen: bool,
+}
+
 struct AppState {
     dirs: Vec<PathBuf>,
     scale: u32,
@@ -50,6 +58,9 @@ struct AppState {
 }
 
 pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result<()> {
+    let saved = load_settings();
+    let fullscreen = fullscreen || saved.fullscreen;
+    let mute = mute || saved.mute;
     let status = store::CATALOG
         .iter()
         .map(|game| {
@@ -62,6 +73,7 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
         })
         .collect();
     let initial_games = games::scan(dirs);
+    eprintln!("ui: {} supported games", initial_games.len());
     let (cover_tx, cover_rx) = mpsc::channel::<games::GameInfo>();
     let state = Arc::new(AppState {
         dirs: dirs.to_vec(),
@@ -98,7 +110,7 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
             .lock()
             .unwrap()
             .iter()
-            .take(8)
+            .take(4)
             .map(|game| game.id.clone())
             .collect();
         for id in ids {
@@ -198,7 +210,7 @@ fn rescan_games(state: &Arc<AppState>) {
     let ids: Vec<String> = {
         let mut games = state.games.lock().unwrap();
         *games = fresh;
-        games.iter().take(8).map(|game| game.id.clone()).collect()
+        games.iter().take(4).map(|game| game.id.clone()).collect()
     };
     for id in ids {
         enqueue_cover(state, &id);
@@ -232,7 +244,12 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
     }
 
     match (method.clone(), path.as_str()) {
-        (Method::Get, "/api/games") => respond_json(request, StatusCode(200), games_payload(state)),
+        (Method::Get, "/api/games") => {
+            respond_json(request, StatusCode(200), games_payload(state, &url))
+        }
+        (Method::Get, "/api/search") => {
+            respond_json(request, StatusCode(200), search_payload(state, &url))
+        }
         (Method::Get, "/api/store") => respond_json(request, StatusCode(200), store_payload(state)),
         (Method::Get, "/api/state") => {
             let running = state.running.lock().unwrap().clone();
@@ -263,6 +280,9 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
             }
             if let Some(fullscreen) = values.fullscreen {
                 *state.fullscreen.lock().unwrap() = fullscreen;
+            }
+            if let Err(error) = persist_settings(state) {
+                eprintln!("ui: cannot save settings: {error:#}");
             }
             respond_json(request, StatusCode(200), settings_payload(state))
         }
@@ -362,41 +382,98 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
     }
 }
 
-fn games_payload(state: &AppState) -> Value {
-    let games = state.games.lock().unwrap().clone();
-    let items: Vec<Value> = games
+fn games_payload(state: &AppState, url: &str) -> Value {
+    let games = state.games.lock().unwrap();
+    let total = games.len();
+    let limit = query_param(url, "limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(80)
+        .clamp(1, 200);
+    let offset = query_param(url, "offset")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(total);
+    let end = (offset + limit).min(total);
+    let items: Vec<Value> = games[offset..end]
         .iter()
-        .map(|game| {
-            let cache = games::cover_cache_path(game);
-            let cover = if cache.exists() {
-                file_url(&cache).map(Value::String).unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            };
-            let cover_http = if cache.exists() {
-                Value::String(format!("/api/cover/{}", game.id))
-            } else {
-                Value::Null
-            };
-            json!({
-                "id": game.id,
-                "title": game.title,
-                "file": game.path.file_name().and_then(|value| value.to_str()).unwrap_or(""),
-                "mapper": game.mapper_name,
-                "prg_kb": game.prg_kb,
-                "chr_kb": game.chr_kb,
-                "battery": game.battery,
-                "size_kb": game.size_kb,
-                "size": games::human_kb(game.size_kb),
-                "cover": cover,
-                "cover_http": cover_http,
-            })
-        })
+        .map(|game| game_json(game))
         .collect();
     json!({
         "games": items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
         "dirs": state.dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
     })
+}
+
+fn game_json(game: &games::GameInfo) -> Value {
+    let cache = games::cover_cache_path(game);
+    let cover = if cache.exists() {
+        file_url(&cache).map(Value::String).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let cover_http = if cache.exists() {
+        Value::String(format!("/api/cover/{}", game.id))
+    } else {
+        Value::Null
+    };
+    json!({
+        "id": game.id,
+        "title": game.title,
+        "file": game.path.file_name().and_then(|value| value.to_str()).unwrap_or(""),
+        "mapper": game.mapper_name,
+        "prg_kb": game.prg_kb,
+        "chr_kb": game.chr_kb,
+        "battery": game.battery,
+        "size_kb": game.size_kb,
+        "size": games::human_kb(game.size_kb),
+        "cover": cover,
+        "cover_http": cover_http,
+    })
+}
+
+fn search_payload(state: &AppState, url: &str) -> Value {
+    let query = query_param(url, "q")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let limit = query_param(url, "limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(12)
+        .clamp(1, 50);
+    let games = state.games.lock().unwrap();
+    let mut matches = Vec::new();
+    let mut total = 0usize;
+    if !query.is_empty() {
+        for (index, game) in games.iter().enumerate() {
+            if game.title.to_lowercase().contains(&query)
+                || game
+                    .path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&query)
+            {
+                total += 1;
+                if matches.len() < limit {
+                    let mut value = game_json(game);
+                    value["index"] = json!(index);
+                    matches.push(value);
+                }
+            }
+        }
+    }
+    json!({"results": matches, "total": total, "query": query})
+}
+
+fn query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?')?.1;
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.into_owned())
 }
 
 fn store_payload(state: &AppState) -> Value {
@@ -496,6 +573,41 @@ fn settings_payload(state: &AppState) -> Value {
         "fullscreen": *state.fullscreen.lock().unwrap(),
         "scale": state.scale,
     })
+}
+
+fn settings_path() -> PathBuf {
+    if let Some(dir) = std::env::var_os("EMDENDI_CONFIG_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("settings.json");
+        }
+    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| PathBuf::from(".config"));
+    base.join("emdendi").join("settings.json")
+}
+
+fn load_settings() -> PersistedSettings {
+    let Ok(text) = std::fs::read_to_string(settings_path()) else {
+        return PersistedSettings::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn persist_settings(state: &AppState) -> Result<()> {
+    let settings = PersistedSettings {
+        mute: *state.mute.lock().unwrap(),
+        fullscreen: *state.fullscreen.lock().unwrap(),
+    };
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, serde_json::to_vec_pretty(&settings)?)?;
+    std::fs::rename(temporary, path)?;
+    Ok(())
 }
 
 fn start_download(state: &Arc<AppState>, id: &str) -> Result<()> {

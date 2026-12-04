@@ -1,6 +1,7 @@
 mod audio;
 mod games;
 mod headless;
+mod saves;
 mod store;
 mod ui_server;
 
@@ -35,6 +36,7 @@ struct Args {
     screenshot: Option<PathBuf>,
     wav: Option<PathBuf>,
     press_start: bool,
+    cleanup_roms: bool,
     library: bool,
     library_dirs: Vec<PathBuf>,
 }
@@ -55,6 +57,7 @@ fn print_help() {
            --screenshot PATH      save the last frame as PNG (headless)\n\
            --wav PATH             record APU output to a WAV file (headless)\n\
            --start                pulse Start in headless mode (reach title/gameplay)\n\
+           --cleanup-roms         move invalid/unsupported ROMs to quarantine\n\
            --scale N              initial window scale (default 3)\n\
            --fullscreen           start in fullscreen\n\
            --mute                 start muted\n\
@@ -93,6 +96,7 @@ fn parse_args() -> Result<Option<Args>> {
     let mut screenshot = None;
     let mut wav = None;
     let mut press_start = false;
+    let mut cleanup_roms = false;
     let mut library = false;
     let mut library_dirs = Vec::new();
 
@@ -122,6 +126,7 @@ fn parse_args() -> Result<Option<Args>> {
                 ));
             }
             "--start" => press_start = true,
+            "--cleanup-roms" => cleanup_roms = true,
             "--ui" | "--library" => library = true,
             "--library-dir" => {
                 library_dirs.push(PathBuf::from(
@@ -166,6 +171,7 @@ fn parse_args() -> Result<Option<Args>> {
         screenshot,
         wav,
         press_start,
+        cleanup_roms,
         library: need_library,
         library_dirs,
     }))
@@ -288,6 +294,20 @@ fn main() -> Result<()> {
         return Ok(());
     };
 
+    if args.cleanup_roms {
+        let dirs = if args.library_dirs.is_empty() {
+            games::default_dirs()
+        } else {
+            args.library_dirs.clone()
+        };
+        let report = games::cleanup_roms(&dirs);
+        println!("Перемещено в карантин: {}", report.moved.len());
+        if !report.failed.is_empty() {
+            eprintln!("Не удалось переместить: {}", report.failed.len());
+        }
+        return Ok(());
+    }
+
     if args.headless {
         let rom = args
             .rom
@@ -327,6 +347,17 @@ fn run_emulator(rom: &Path, scale: u32, fullscreen_start: bool, mute: bool) -> R
         nes.bus.cart.mapper_id,
         nes.bus.cart.mapper_name()
     );
+    let save_path = if nes.has_battery() {
+        saves::battery_path(rom)
+    } else {
+        None
+    };
+    if let Some(path) = save_path.as_ref() {
+        eprintln!("save: {}", path.display());
+        if let Err(error) = nes.load_battery(path) {
+            eprintln!("warning: cannot load save: {error:#}");
+        }
+    }
 
     let sdl_context = sdl2::init().map_err(|e| anyhow!("SDL init: {e}"))?;
     let _ = sdl2::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
@@ -379,6 +410,7 @@ fn run_emulator(rom: &Path, scale: u32, fullscreen_start: bool, mute: bool) -> R
     let mut fullscreen = fullscreen_start;
     let mut fps_counter = 0u32;
     let mut fps_timer = Instant::now();
+    let mut last_save = Instant::now();
     let mut next_frame = Instant::now();
     let mut audio_buffer = Vec::with_capacity(1024);
     let mut running = true;
@@ -470,6 +502,15 @@ fn run_emulator(rom: &Path, scale: u32, fullscreen_start: bool, mute: bool) -> R
             fps_counter += 1;
         }
 
+        if let Some(path) = save_path.as_ref() {
+            if last_save.elapsed() >= Duration::from_secs(30) {
+                if let Err(error) = nes.save_battery(path) {
+                    eprintln!("warning: cannot save battery: {error:#}");
+                }
+                last_save = Instant::now();
+            }
+        }
+
         texture.update(None, nes.framebuffer(), PITCH)?;
         let (out_w, out_h) = sdl(canvas.output_size())?;
         let scale = (out_w / WIDTH).min(out_h / HEIGHT).max(1);
@@ -518,5 +559,10 @@ fn run_emulator(rom: &Path, scale: u32, fullscreen_start: bool, mute: bool) -> R
         }
     }
 
+    if let Some(path) = save_path.as_ref() {
+        if let Err(error) = nes.save_battery(path) {
+            eprintln!("warning: cannot save battery: {error:#}");
+        }
+    }
     Ok(())
 }

@@ -16,6 +16,7 @@ pub struct GameInfo {
     pub id: String,
     pub path: PathBuf,
     pub title: String,
+    pub mapper_id: u16,
     pub mapper_name: &'static str,
     pub prg_kb: usize,
     pub chr_kb: usize,
@@ -66,7 +67,9 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<GameInfo> {
             continue;
         }
         if let Ok(info) = parse_info(&path) {
-            games.push(info);
+            if info.mapper_id <= 3 {
+                games.push(info);
+            }
         }
     }
     games.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
@@ -89,7 +92,12 @@ fn walk_path(path: &Path, depth: usize, files: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || name == "target" || name == "screenshots" {
+        if name.starts_with('.')
+            || name == "target"
+            || name == "screenshots"
+            || name.eq_ignore_ascii_case("quarantine")
+            || name.eq_ignore_ascii_case("_quarantine")
+        {
             continue;
         }
         if path.is_dir() {
@@ -125,9 +133,13 @@ pub fn parse_info(path: &Path) -> Result<GameInfo> {
     let chr_kb = header[5] as usize * 8;
     let mapper = ((header[7] & 0xF0) as u16) | ((header[6] >> 4) as u16);
     let battery = header[6] & 0x02 != 0;
-    let size_kb = fs::metadata(path)
-        .map(|meta| meta.len() / 1024)
-        .unwrap_or(0);
+    let trainer = header[6] & 0x04 != 0;
+    let expected = 16 + usize::from(trainer) * 512 + prg_kb * 1024 + chr_kb * 1024;
+    let actual = fs::metadata(path).with_context(|| "stat ROM")?.len() as usize;
+    if actual < expected {
+        bail!("truncated ROM: expected at least {expected} bytes, got {actual}");
+    }
+    let size_kb = actual as u64 / 1024;
     let stem = path
         .file_stem()
         .and_then(|value| value.to_str())
@@ -139,6 +151,7 @@ pub fn parse_info(path: &Path) -> Result<GameInfo> {
         id: format!("{:016x}", hasher.finish()),
         path: path.to_path_buf(),
         title: prettify_title(stem),
+        mapper_id: mapper,
         mapper_name: mapper_name(mapper),
         prg_kb,
         chr_kb,
@@ -364,5 +377,88 @@ pub fn human_kb(kb: u64) -> String {
         format!("{:.1} МБ", kb as f32 / 1024.0)
     } else {
         format!("{kb} КБ")
+    }
+}
+
+#[derive(Default)]
+pub struct CleanupReport {
+    pub moved: Vec<PathBuf>,
+    pub failed: Vec<(PathBuf, String)>,
+}
+
+/// Move invalid or unsupported ROMs to a quarantine folder.
+///
+/// Files are never deleted. Quarantine default:
+/// `$XDG_DATA_HOME/emdendi/quarantine` or `~/.local/share/emdendi/quarantine`.
+pub fn cleanup_roms(dirs: &[PathBuf]) -> CleanupReport {
+    let mut files = Vec::new();
+    for dir in dirs {
+        walk_path(dir, 0, &mut files);
+    }
+    let mut seen = HashSet::new();
+    let mut report = CleanupReport::default();
+    for path in files {
+        let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map(|name| name.eq_ignore_ascii_case("nestest.nes"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let reason = match parse_info(&path) {
+            Ok(info) if info.mapper_id <= 3 => continue,
+            Ok(info) => format!("mapper {} не поддерживается", info.mapper_id),
+            Err(error) => error.to_string(),
+        };
+        match move_to_quarantine(&path) {
+            Ok(target) => {
+                eprintln!(
+                    "cleanup: {} -> {} ({reason})",
+                    path.display(),
+                    target.display()
+                );
+                report.moved.push(target);
+            }
+            Err(error) => {
+                eprintln!("cleanup: cannot move {}: {error:#}", path.display());
+                report.failed.push((path, format!("{error:#}")));
+            }
+        }
+    }
+    report
+}
+
+fn quarantine_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from(".local/share"));
+    base.join("emdendi").join("quarantine")
+}
+
+fn move_to_quarantine(path: &Path) -> Result<PathBuf> {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    canonical.hash(&mut hasher);
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("rom.nes");
+    let target = quarantine_dir().join(format!("{:016x}-{name}", hasher.finish()));
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(path, &target) {
+        Ok(()) => Ok(target),
+        Err(_) => {
+            fs::copy(path, &target)?;
+            fs::remove_file(path)?;
+            Ok(target)
+        }
     }
 }

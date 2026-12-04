@@ -103,8 +103,9 @@ pub fn add_legal_pc_source() -> Result<SourcesConfig> {
 }
 
 /// Only allow direct HTTPS downloads from known open-source hosting hosts.
-/// This keeps the offline downloader useful for legal freeware while magnet
-/// and arbitrary mirrors remain link-only.
+/// This keeps the HTTP downloader useful for legal freeware; arbitrary
+/// mirrors stay link-only. Magnet links are handled by the embedded torrent
+/// engine instead.
 pub fn is_allowed_download_url(uri: &str) -> bool {
     let Ok(parsed) = url::Url::parse(uri) else {
         return false;
@@ -123,6 +124,18 @@ pub fn is_allowed_download_url(uri: &str) -> bool {
                 | "codeberg.org"
         )
     )
+}
+
+pub fn is_magnet_uri(uri: &str) -> bool {
+    let uri = uri.trim_start();
+    uri.get(..7)
+        .map(|prefix| prefix.eq_ignore_ascii_case("magnet:"))
+        .unwrap_or(false)
+}
+
+/// Links the built-in downloader can fetch without an external client.
+pub fn is_supported_download_uri(uri: &str) -> bool {
+    is_magnet_uri(uri) || is_allowed_download_url(uri)
 }
 
 pub fn config_path() -> PathBuf {
@@ -655,6 +668,17 @@ mod tests {
         assert_eq!(id.as_bytes()[13], b'-');
         assert_eq!(id.as_bytes()[18], b'-');
         assert_eq!(id.as_bytes()[23], b'-');
+    }
+
+    #[test]
+    fn download_support_includes_magnets_and_known_https() {
+        assert!(is_supported_download_uri("magnet:?xt=urn:btih:abc"));
+        assert!(is_supported_download_uri(
+            "https://github.com/user/game/releases/download/v1/game.zip"
+        ));
+        assert!(!is_supported_download_uri("https://example.com/game.zip"));
+        assert!(!is_supported_download_uri("http://github.com/game.zip"));
+        assert!(!is_supported_download_uri("ftp://example.com/game.zip"));
     }
 }
 

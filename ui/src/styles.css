@@ -527,11 +527,48 @@ button:focus-visible {
   backdrop-filter: blur(12px);
 }
 
-.card-unverified {
+.card-incomplete {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: inline-flex;
+  height: 18px;
+  align-items: center;
+  padding: 0 7px;
+  border: 1px solid rgba(255, 170, 90, 0.36);
+  border-radius: 999px;
+  background: rgba(28, 16, 8, 0.74);
+  color: rgba(255, 205, 150, 0.95);
+  font-size: 8px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  line-height: 1;
+  backdrop-filter: blur(12px);
+}
+
+.card-installer {
   position: absolute;
   top: 8px;
   right: 8px;
   display: inline-flex;
+  height: 18px;
+  align-items: center;
+  padding: 0 7px;
+  border: 1px solid rgba(120, 190, 255, 0.32);
+  border-radius: 999px;
+  background: rgba(10, 16, 24, 0.7);
+  color: rgba(180, 220, 255, 0.92);
+  font-size: 8px;
+  font-weight: 650;
+  letter-spacing: 0.065em;
+  line-height: 1;
+  backdrop-filter: blur(12px);
+}
+
+.card-unverified {
+  position: absolute;
+  top: 8px;
+  right: 8px;  display: inline-flex;
   height: 18px;
   align-items: center;
   padding: 0 7px;
@@ -688,19 +725,34 @@ button:focus-visible {
 }
 
 .card-progress {
-  width: 48px;
-  height: 3px;
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 5px;
   overflow: hidden;
-  border-radius: 99px;
-  background: rgba(255, 255, 255, 0.24);
+  background: rgba(10, 12, 16, 0.55);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  pointer-events: none;
 }
 
 .card-progress i {
   display: block;
   height: 100%;
-  border-radius: inherit;
+  border-radius: 0 99px 99px 0;
   background: var(--white);
+  box-shadow: 0 0 10px rgba(255, 255, 255, 0.55);
   transition: width 0.35s ease;
+}
+
+.card-progress.is-paused i {
+  background: repeating-linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.72) 0 6px,
+    rgba(255, 255, 255, 0.3) 6px 12px
+  );
+  box-shadow: none;
+  opacity: 0.72;
 }
 
 /* Hero -------------------------------------------------------------- */
@@ -805,6 +857,10 @@ button:focus-visible {
   background: rgba(255, 255, 255, 0.14);
 }
 
+.download-cancel {
+  padding: 14px 24px;
+}
+
 .circle-button {
   display: grid;
   width: 52px;
@@ -847,6 +903,10 @@ button:focus-visible {
   border-radius: inherit;
   background: var(--white);
   transition: width 0.35s ease;
+}
+
+.download-line.paused i {
+  opacity: 0.55;
 }
 
 @keyframes hero-in {
@@ -1029,6 +1089,14 @@ button:focus-visible {
 
 .search-input::placeholder {
   color: rgba(255, 255, 255, 0.38);
+}
+
+.search-count {
+  flex: 0 0 auto;
+  color: rgba(255, 255, 255, 0.38);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .search-results {

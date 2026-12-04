@@ -302,6 +302,9 @@ pub fn build_command(
         }
     }
 
+    if let Some(prefix) = game.proton_prefix.as_deref() {
+        command.env("ORBITA_PROTON_PREFIX", prefix);
+    }
     if root.is_dir() {
         command.current_dir(root);
     }
@@ -396,6 +399,9 @@ mod command_tests {
             prg_kb: 0,
             chr_kb: 0,
             battery: false,
+            installer: false,
+            incomplete: false,
+            proton_prefix: None,
         }
     }
 

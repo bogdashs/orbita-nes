@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,7 +21,9 @@ use crate::games;
 use crate::library;
 use crate::runners;
 use crate::sources;
+use crate::storage;
 use crate::store::{self, DownloadMsg};
+use crate::torrent::{self, DownloadControl};
 
 #[derive(RustEmbed)]
 #[folder = "ui/dist/"]
@@ -57,9 +59,33 @@ struct RunningGame {
 #[derive(Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum SourceDownloadStatus {
-    Downloading { received: u64, total: u64 },
-    Installed { path: String, game_id: String },
-    Failed { error: String },
+    Downloading {
+        received: u64,
+        total: u64,
+    },
+    Paused {
+        received: u64,
+        total: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    Installed {
+        path: String,
+        game_id: String,
+    },
+    Failed {
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+}
+
+/// A live torrent download that can be paused and resumed without restarting
+/// the session. The destination travels with the channel so the same folder is
+/// reused when the download is resumed.
+struct SourceControl {
+    commands: Sender<DownloadControl>,
+    path: PathBuf,
 }
 
 struct AppState {
@@ -73,6 +99,7 @@ struct AppState {
     runners: Mutex<runners::RunnerConfig>,
     sources: Mutex<sources::SourcesRuntime>,
     source_downloads: Mutex<HashMap<String, SourceDownloadStatus>>,
+    source_controls: Mutex<HashMap<String, SourceControl>>,
     source_ops: Mutex<()>,
     cover_queue: Mutex<HashSet<String>>,
     cover_tx: Sender<games::GameInfo>,
@@ -103,7 +130,8 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
         sources_runtime.config.sources.len(),
         sources_runtime.games.len()
     );
-    let initial_games = library::scan(dirs);
+    let mut initial_games = library::scan(dirs);
+    mark_incomplete_from_sources(&mut initial_games, &sources_runtime);
     eprintln!("ui: {} games in library", initial_games.len());
     let (cover_tx, cover_rx) = mpsc::channel::<games::GameInfo>();
     let state = Arc::new(AppState {
@@ -120,6 +148,7 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
         runners: Mutex::new(runner_config),
         sources: Mutex::new(sources_runtime),
         source_downloads: Mutex::new(HashMap::new()),
+        source_controls: Mutex::new(HashMap::new()),
         source_ops: Mutex::new(()),
         cover_queue: Mutex::new(HashSet::new()),
         cover_tx,
@@ -245,7 +274,11 @@ fn enqueue_cover(state: &Arc<AppState>, id: &str) {
 }
 
 fn rescan_games(state: &Arc<AppState>) {
-    let fresh = library::scan(&state.dirs);
+    let mut fresh = library::scan(&state.dirs);
+    {
+        let sources = state.sources.lock().unwrap();
+        mark_incomplete_from_sources(&mut fresh, &sources);
+    }
     let ids: Vec<String> = {
         let mut games = state.games.lock().unwrap();
         *games = fresh;
@@ -300,6 +333,11 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
         | (Method::Get, "/api/catalog_games") => {
             respond_json(request, StatusCode(200), catalog_games_payload(state, &url))
         }
+        (Method::Get, "/api/catalog/search") => respond_json(
+            request,
+            StatusCode(200),
+            catalog_search_payload(state, &url),
+        ),
         (Method::Get, "/api/sources") => {
             let runtime = state.sources.lock().unwrap();
             respond_json(request, StatusCode(200), sources_payload(&runtime))
@@ -416,6 +454,30 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
                 }
             };
             match start_source_download(state, &values.id) {
+                Ok(()) => respond_json(request, StatusCode(200), json!({"ok": true})),
+                Err(error) => respond_json(
+                    request,
+                    StatusCode(409),
+                    json!({"ok": false, "error": error.to_string()}),
+                ),
+            }
+        }
+        (Method::Post, "/api/sources/cancel") => {
+            #[derive(Deserialize)]
+            struct CancelSource {
+                id: String,
+            }
+            let values: CancelSource = match serde_json::from_str(&body) {
+                Ok(values) => values,
+                Err(error) => {
+                    return respond_json(
+                        request,
+                        StatusCode(400),
+                        json!({"ok": false, "error": format!("bad request: {error}")}),
+                    )
+                }
+            };
+            match pause_source_download(state, &values.id) {
                 Ok(()) => respond_json(request, StatusCode(200), json!({"ok": true})),
                 Err(error) => respond_json(
                     request,
@@ -680,6 +742,62 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
             rescan_games(state);
             respond_json(request, StatusCode(200), json!({"ok": true}))
         }
+        (Method::Get, "/api/storage") => {
+            let storage::StorageReport {
+                items,
+                total_bytes,
+                roots,
+            } = storage::scan(&state.dirs);
+            respond_json(
+                request,
+                StatusCode(200),
+                json!({
+                    "ok": true,
+                    "items": items,
+                    "total_bytes": total_bytes,
+                    "roots": roots,
+                }),
+            )
+        }
+        (Method::Post, "/api/storage/delete") => {
+            #[derive(Deserialize)]
+            struct DeleteRequest {
+                id: String,
+                #[serde(default)]
+                delete_files: bool,
+            }
+            let values: DeleteRequest = match serde_json::from_str(&body) {
+                Ok(values) => values,
+                Err(error) => {
+                    return respond_json(
+                        request,
+                        StatusCode(400),
+                        json!({"ok": false, "error": format!("bad request: {error}")}),
+                    )
+                }
+            };
+            match storage::delete(&values.id, values.delete_files, &state.dirs) {
+                Ok(result) => {
+                    rescan_games(state);
+                    respond_json(
+                        request,
+                        StatusCode(200),
+                        json!({
+                            "ok": true,
+                            "deleted": result.deleted,
+                            "files_deleted": result.files_deleted,
+                            "removed_record": result.removed_record,
+                            "freed_bytes": result.freed_bytes,
+                        }),
+                    )
+                }
+                Err(error) => respond_json(
+                    request,
+                    StatusCode(409),
+                    json!({"ok": false, "error": error.to_string()}),
+                ),
+            }
+        }
         _ => {
             if method == Method::Get {
                 if let Some(asset) = path.strip_prefix('/') {
@@ -826,6 +944,127 @@ fn catalog_title_key(title: &str) -> String {
         .to_lowercase()
 }
 
+/// Normalize a source/local title for matching, dropping release tags such as
+/// `[Portable]`, `[RePack]` and punctuation.
+fn normalized_title(value: &str) -> String {
+    let mut text = value.to_lowercase().replace('ё', "е");
+    while let (Some(start), Some(end)) = (text.find('['), text.find(']')) {
+        if end < start {
+            break;
+        }
+        text.replace_range(start..=end, " ");
+    }
+    for tag in [
+        "portable",
+        "re pack",
+        "repack",
+        "архив",
+        "drm free",
+        "fitgirl",
+        "gog",
+    ] {
+        text = text.replace(tag, " ");
+    }
+    text.chars()
+        .map(|character| {
+            if character.is_alphanumeric() {
+                character
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_size_label(value: &str) -> Option<u64> {
+    let value = value.trim().replace(',', ".");
+    let split = value.find(|character: char| character.is_alphabetic())?;
+    let (number, unit) = value.split_at(split);
+    let number = number.trim().parse::<f64>().ok()?;
+    if !number.is_finite() || number <= 0.0 {
+        return None;
+    }
+    let unit = unit.trim().to_ascii_lowercase();
+    let multiplier = match unit.as_str() {
+        "tb" | "тб" => 1024u64.pow(4),
+        "gb" | "гб" => 1024u64.pow(3),
+        "mb" | "мб" => 1024u64.pow(2),
+        "kb" | "кб" => 1024u64,
+        "b" | "б" => 1,
+        _ => return None,
+    };
+    Some((number * multiplier as f64) as u64)
+}
+
+/// Source downloads often unpack portable games directly into `games/pc`.
+/// Compare those folders with the manifest size so a paused/incomplete torrent
+/// is not offered as a playable game.
+
+fn expected_for_title(expected: &HashMap<String, u64>, title: &str) -> Option<u64> {
+    let key = normalized_title(title);
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(bytes) = expected.get(&key) {
+        return Some(*bytes);
+    }
+    let local_tokens: HashSet<&str> = key.split_whitespace().collect();
+    let mut best: Option<u64> = None;
+    for (candidate, bytes) in expected {
+        let candidate_tokens: HashSet<&str> = candidate.split_whitespace().collect();
+        let same_tokens = local_tokens == candidate_tokens;
+        let contained =
+            key.len() >= 4 && (candidate.contains(&key) || key.contains(candidate.as_str()));
+        if same_tokens || contained {
+            best = Some(best.map_or(*bytes, |current| current.min(*bytes)));
+        }
+    }
+    best
+}
+
+fn mark_incomplete_from_sources(
+    games: &mut [library::GameInfo],
+    runtime: &sources::SourcesRuntime,
+) {
+    let mut expected: HashMap<String, u64> = HashMap::new();
+    for source in &runtime.games {
+        let Some(bytes) = parse_size_label(&source.file_size) else {
+            continue;
+        };
+        let key = normalized_title(&source.title);
+        if key.is_empty() {
+            continue;
+        }
+        expected
+            .entry(key)
+            .and_modify(|current| *current = (*current).min(bytes))
+            .or_insert(bytes);
+    }
+    if expected.is_empty() {
+        return;
+    }
+    for game in games.iter_mut() {
+        if game.platform != library::Platform::Pc || game.manual {
+            continue;
+        }
+        let Some(_expected) = expected_for_title(&expected, &game.title) else {
+            continue;
+        };
+        if game.root.join(".orbita-incomplete").exists() {
+            game.incomplete = true;
+            continue;
+        }
+        let complete = game.root.join(".orbita-torrent-complete").exists()
+            || game.root.join(".orbita-source-complete").exists();
+        if !complete {
+            game.incomplete = true;
+        }
+    }
+}
+
 fn catalog_games_payload(state: &AppState, url: &str) -> Value {
     let local = state.games.lock().unwrap();
     let remote = state.sources.lock().unwrap();
@@ -895,6 +1134,258 @@ fn catalog_games_payload(state: &AppState, url: &str) -> Value {
     })
 }
 
+/// Normalize free-form search input: lower case, `ё` to `е`, and collapsed
+/// whitespace. Latin and Cyrillic layouts are deliberately not transliterated.
+fn search_normalize(text: &str) -> String {
+    text.to_lowercase()
+        .replace('ё', "е")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn search_tokens(query: &str) -> Vec<String> {
+    search_normalize(query)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// A catalog entry considered by the server-side search. Store entries are
+/// addressed by index, local and source games are borrowed while the request
+/// holds the corresponding state locks.
+#[derive(Clone, Copy)]
+enum CatalogSearchItem<'a> {
+    Store(usize),
+    Local(&'a library::GameInfo),
+    Remote(&'a sources::SourceGame),
+}
+
+impl CatalogSearchItem<'_> {
+    fn title(&self) -> &str {
+        match *self {
+            Self::Store(index) => store::CATALOG[index].title,
+            Self::Local(game) => &game.title,
+            Self::Remote(game) => &game.title,
+        }
+    }
+
+    fn platform(self) -> library::Platform {
+        match self {
+            Self::Store(_) => library::Platform::Nes,
+            Self::Local(game) => game.platform,
+            Self::Remote(game) => game.platform,
+        }
+    }
+
+    fn unverified(self) -> bool {
+        match self {
+            Self::Store(_) => false,
+            Self::Local(game) => game.unverified,
+            Self::Remote(_) => false,
+        }
+    }
+
+    fn haystack(self) -> String {
+        match self {
+            Self::Store(index) => {
+                let game = &store::CATALOG[index];
+                format!(
+                    "{} {} {} {}",
+                    game.title, game.author, game.genre, game.file
+                )
+            }
+            Self::Local(game) => format!(
+                "{} {} {} {} {}",
+                game.title,
+                game.path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or(""),
+                game.root
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or(""),
+                game.serial.as_deref().unwrap_or(""),
+                games::human_kb(game.size_kb)
+            ),
+            Self::Remote(game) => format!(
+                "{} {} {} {}",
+                game.title,
+                game.source_name,
+                game.file_size,
+                game.upload_date.as_deref().unwrap_or("")
+            ),
+        }
+    }
+
+    fn search_rank(self, needle: &str, tokens: &[String]) -> Option<u8> {
+        let title = search_normalize(self.title());
+        let haystack = search_normalize(&self.haystack());
+        if !tokens.iter().all(|token| haystack.contains(token.as_str())) {
+            return None;
+        }
+        Some(if title == needle {
+            0
+        } else if title.starts_with(needle) {
+            1
+        } else if title.contains(needle) {
+            2
+        } else {
+            3
+        })
+    }
+
+    fn to_catalog_json(
+        self,
+        store_status: &[ItemStatus],
+        downloads: &HashMap<String, SourceDownloadStatus>,
+    ) -> Value {
+        match self {
+            Self::Store(index) => store_item_json(index, store_status.get(index)),
+            Self::Local(game) => local_catalog_item_json(game),
+            Self::Remote(game) => source_store_item_json(game, downloads.get(&game.id)),
+        }
+    }
+}
+
+/// Merge local, built-in store and source games for search. Deduplication by
+/// title follows the catalog: local games win, then built-in store entries,
+/// then source games. A source game with an active download always stays so
+/// its progress is never hidden.
+fn merged_catalog_search_items<'a>(
+    local: &'a [library::GameInfo],
+    remote: &'a [sources::SourceGame],
+    downloads: &HashMap<String, SourceDownloadStatus>,
+) -> Vec<CatalogSearchItem<'a>> {
+    let mut seen_titles: HashSet<String> = HashSet::new();
+    let mut items = Vec::with_capacity(local.len() + store::CATALOG.len() + remote.len());
+    for game in local {
+        seen_titles.insert(catalog_title_key(&game.title));
+        items.push(CatalogSearchItem::Local(game));
+    }
+    for (index, game) in store::CATALOG.iter().enumerate() {
+        if seen_titles.insert(catalog_title_key(game.title)) {
+            items.push(CatalogSearchItem::Store(index));
+        }
+    }
+    for game in remote {
+        let key = catalog_title_key(&game.title);
+        if downloads.contains_key(&game.id) || seen_titles.insert(key) {
+            items.push(CatalogSearchItem::Remote(game));
+        }
+    }
+    items
+}
+
+/// Filter, rank and page the merged search list. All query words must occur in
+/// any order; title matches rank above matches in other fields.
+fn search_catalog_items<'a>(
+    items: &[CatalogSearchItem<'a>],
+    query: &str,
+    platform: Option<library::Platform>,
+    offset: usize,
+    limit: usize,
+) -> (Vec<CatalogSearchItem<'a>>, usize) {
+    let tokens = search_tokens(query);
+    if tokens.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let needle = tokens.join(" ");
+    let mut matches: Vec<(u8, CatalogSearchItem<'a>)> = items
+        .iter()
+        .copied()
+        .filter(|item| {
+            platform
+                .map(|platform| item.platform() == platform)
+                .unwrap_or(true)
+        })
+        .filter_map(|item| item.search_rank(&needle, &tokens).map(|rank| (rank, item)))
+        .collect();
+    let total = matches.len();
+    matches.sort_by_cached_key(|(rank, item)| {
+        (
+            *rank,
+            item.unverified(),
+            item.title().to_lowercase(),
+            item.platform().as_str(),
+        )
+    });
+    let page = matches
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(_, item)| item)
+        .collect();
+    (page, total)
+}
+
+fn local_catalog_item_json(game: &library::GameInfo) -> Value {
+    let mut value = game_json(game);
+    value["author"] = json!("");
+    value["genre"] = json!("Библиотека");
+    value["description"] = json!("Локальная игра из библиотеки Orbita.");
+    value["status"] = json!("installed");
+    value["progress"] = json!(1.0);
+    value["error"] = Value::Null;
+    value["installed"] = json!(true);
+    value["game_id"] = json!(game.id);
+    value["source_name"] = Value::Null;
+    value["library"] = json!(true);
+    value
+}
+
+/// Server-side search across local, built-in store and enabled source games.
+/// Returns catalog-shaped items so the UI can select a game without loading
+/// every page.
+fn catalog_search_payload(state: &AppState, url: &str) -> Value {
+    let query = query_param(url, "q").unwrap_or_default();
+    let query = query.trim();
+    let filter = query_param(url, "platform")
+        .as_deref()
+        .and_then(library::Platform::parse);
+    let limit = query_param(url, "limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(30)
+        .clamp(1, 100);
+    let offset = query_param(url, "offset")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+
+    if query.is_empty() {
+        return json!({
+            "results": [],
+            "total": 0,
+            "query": "",
+            "platform": filter.map(|platform| platform.as_str()).unwrap_or("all"),
+            "limit": limit,
+            "offset": 0,
+        });
+    }
+
+    // Snapshot store statuses before taking the game/source locks: a download
+    // worker may hold the store lock while it rescans the library.
+    let store_status = state.store.lock().unwrap().status.clone();
+    let local = state.games.lock().unwrap();
+    let remote = state.sources.lock().unwrap();
+    let downloads = state.source_downloads.lock().unwrap();
+    let items = merged_catalog_search_items(&local, &remote.games, &downloads);
+    let (page, total) = search_catalog_items(&items, query, filter, offset, limit);
+    let results: Vec<Value> = page
+        .iter()
+        .map(|item| item.to_catalog_json(&store_status, &downloads))
+        .collect();
+
+    json!({
+        "results": results,
+        "total": total,
+        "query": query,
+        "platform": filter.map(|platform| platform.as_str()).unwrap_or("all"),
+        "limit": limit,
+        "offset": offset.min(total),
+    })
+}
+
 fn source_game_json(game: &sources::SourceGame) -> Value {
     let size = if game.file_size.trim().is_empty() {
         "—".to_string()
@@ -930,7 +1421,12 @@ fn source_game_json(game: &sources::SourceGame) -> Value {
         "downloadable": game
             .download_uri
             .as_deref()
-            .map(sources::is_allowed_download_url)
+            .map(sources::is_supported_download_uri)
+            .unwrap_or(false),
+        "torrent": game
+            .download_uri
+            .as_deref()
+            .map(sources::is_magnet_uri)
             .unwrap_or(false),
         "file_size": game.file_size,
         "upload_date": game.upload_date,
@@ -973,6 +1469,9 @@ fn game_json(game: &library::GameInfo) -> Value {
         "unverified": game.unverified,
         "manual": game.manual,
         "runner": game.runner,
+        "installer": game.installer,
+        "incomplete": game.incomplete,
+        "proton_prefix": game.proton_prefix,
         "size_kb": game.size_kb,
         "size": games::human_kb(game.size_kb),
         "cover": cover,
@@ -1064,90 +1563,7 @@ fn store_payload(state: &AppState, url: &str) -> Value {
         let items: Vec<Value> = store::CATALOG
             .iter()
             .enumerate()
-            .map(|(index, game)| {
-                let (status, progress, error, installed, cover, cover_http, game_id) =
-                    match runtime.status.get(index) {
-                        Some(ItemStatus::Installed(path)) => {
-                            let info = games::parse_info(path).ok();
-                            let cache = info.as_ref().map(games::cover_cache_path);
-                            let cover = cache
-                                .as_ref()
-                                .filter(|cache| cache.exists())
-                                .and_then(|cache| file_url(cache))
-                                .map(Value::String)
-                                .unwrap_or(Value::Null);
-                            let cover_http = info
-                                .as_ref()
-                                .filter(|info| games::cover_cache_path(info).exists())
-                                .map(|info| Value::String(format!("/api/cover/{}", info.id)))
-                                .unwrap_or(Value::Null);
-                            let game_id = info.as_ref().map(|info| info.id.clone());
-                            (
-                                "installed",
-                                1.0f32,
-                                Value::Null,
-                                true,
-                                cover,
-                                cover_http,
-                                game_id,
-                            )
-                        }
-                        Some(ItemStatus::Downloading { received, total }) => {
-                            let total = (*total).max(1);
-                            (
-                                "downloading",
-                                (*received as f32 / total as f32).clamp(0.0, 1.0),
-                                Value::Null,
-                                false,
-                                Value::Null,
-                                Value::Null,
-                                None,
-                            )
-                        }
-                        Some(ItemStatus::Failed(message)) => (
-                            "failed",
-                            0.0,
-                            Value::String(message.clone()),
-                            false,
-                            Value::Null,
-                            Value::Null,
-                            None,
-                        ),
-                        _ => (
-                            "ready",
-                            0.0,
-                            Value::Null,
-                            false,
-                            Value::Null,
-                            Value::Null,
-                            None,
-                        ),
-                    };
-                json!({
-                    "id": game.id,
-                    "title": game.title,
-                    "platform": "nes",
-                    "platform_label": "NES",
-                    "unverified": false,
-                    "manual": false,
-                    "remote": false,
-                    "author": game.author,
-                    "genre": game.genre,
-                    "players": game.players,
-                    "description": game.description,
-                    "file": game.file,
-                    "mapper": game.mapper,
-                    "size": store::size_label(game.size),
-                    "accent": [game.accent.0, game.accent.1, game.accent.2],
-                    "status": status,
-                    "progress": progress,
-                    "error": error,
-                    "installed": installed,
-                    "cover": cover,
-                    "cover_http": cover_http,
-                    "game_id": game_id,
-                })
-            })
+            .map(|(index, _)| store_item_json(index, runtime.status.get(index)))
             .collect();
         (items, runtime.active)
     };
@@ -1206,6 +1622,91 @@ fn store_payload(state: &AppState, url: &str) -> Value {
     })
 }
 
+fn store_item_json(index: usize, status: Option<&ItemStatus>) -> Value {
+    let game = &store::CATALOG[index];
+    let (status, progress, error, installed, cover, cover_http, game_id) = match status {
+        Some(ItemStatus::Installed(path)) => {
+            let info = games::parse_info(path).ok();
+            let cache = info.as_ref().map(games::cover_cache_path);
+            let cover = cache
+                .as_ref()
+                .filter(|cache| cache.exists())
+                .and_then(|cache| file_url(cache))
+                .map(Value::String)
+                .unwrap_or(Value::Null);
+            let cover_http = info
+                .as_ref()
+                .filter(|info| games::cover_cache_path(info).exists())
+                .map(|info| Value::String(format!("/api/cover/{}", info.id)))
+                .unwrap_or(Value::Null);
+            let game_id = info.as_ref().map(|info| info.id.clone());
+            (
+                "installed",
+                1.0f32,
+                Value::Null,
+                true,
+                cover,
+                cover_http,
+                game_id,
+            )
+        }
+        Some(ItemStatus::Downloading { received, total }) => {
+            let total = (*total).max(1);
+            (
+                "downloading",
+                (*received as f32 / total as f32).clamp(0.0, 1.0),
+                Value::Null,
+                false,
+                Value::Null,
+                Value::Null,
+                None,
+            )
+        }
+        Some(ItemStatus::Failed(message)) => (
+            "failed",
+            0.0,
+            Value::String(message.clone()),
+            false,
+            Value::Null,
+            Value::Null,
+            None,
+        ),
+        _ => (
+            "ready",
+            0.0,
+            Value::Null,
+            false,
+            Value::Null,
+            Value::Null,
+            None,
+        ),
+    };
+    json!({
+        "id": game.id,
+        "title": game.title,
+        "platform": "nes",
+        "platform_label": "NES",
+        "unverified": false,
+        "manual": false,
+        "remote": false,
+        "author": game.author,
+        "genre": game.genre,
+        "players": game.players,
+        "description": game.description,
+        "file": game.file,
+        "mapper": game.mapper,
+        "size": store::size_label(game.size),
+        "accent": [game.accent.0, game.accent.1, game.accent.2],
+        "status": status,
+        "progress": progress,
+        "error": error,
+        "installed": installed,
+        "cover": cover,
+        "cover_http": cover_http,
+        "game_id": game_id,
+    })
+}
+
 fn source_store_item_json(
     game: &sources::SourceGame,
     download: Option<&SourceDownloadStatus>,
@@ -1246,7 +1747,12 @@ fn source_store_item_json(
         "downloadable": game
             .download_uri
             .as_deref()
-            .map(sources::is_allowed_download_url)
+            .map(sources::is_supported_download_uri)
+            .unwrap_or(false),
+        "torrent": game
+            .download_uri
+            .as_deref()
+            .map(sources::is_magnet_uri)
             .unwrap_or(false),
         "file_size": game.file_size,
         "upload_date": game.upload_date,
@@ -1256,18 +1762,25 @@ fn source_store_item_json(
             value["status"] = json!("downloading");
             value["progress"] = json!((*received as f64 / (*total).max(1) as f64).clamp(0.0, 1.0));
         }
+        Some(SourceDownloadStatus::Paused {
+            received, total, ..
+        }) => {
+            value["status"] = json!("paused");
+            value["progress"] = json!((*received as f64 / (*total).max(1) as f64).clamp(0.0, 1.0));
+        }
         Some(SourceDownloadStatus::Installed { path, game_id }) => {
+            let file_name = Path::new(path).file_name().and_then(|name| name.to_str());
+            let installer = file_name
+                .map(|name| name.to_ascii_lowercase().starts_with("setup"))
+                .unwrap_or(false);
             value["status"] = json!("installed");
             value["installed"] = json!(true);
             value["progress"] = json!(1.0);
             value["game_id"] = json!(game_id);
-            value["file"] = Path::new(path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| json!(name))
-                .unwrap_or(Value::Null);
+            value["installer"] = json!(installer);
+            value["file"] = file_name.map(|name| json!(name)).unwrap_or(Value::Null);
         }
-        Some(SourceDownloadStatus::Failed { error }) => {
+        Some(SourceDownloadStatus::Failed { error, .. }) => {
             value["status"] = json!("failed");
             value["error"] = json!(error);
         }
@@ -1289,48 +1802,98 @@ fn start_source_download(state: &Arc<AppState>, id: &str) -> Result<()> {
     let uri = game
         .download_uri
         .clone()
-        .context("у этой игры нет прямой ссылки для скачивания")?;
-    if !sources::is_allowed_download_url(&uri) {
+        .context("у этой игры нет ссылки для скачивания")?;
+    if !sources::is_supported_download_uri(&uri) {
         bail!(
-            "оффлайн-загрузка разрешена только для открытых HTTPS-источников \
-             (GitHub / GitLab / Codeberg); magnet-ссылки не поддерживаются"
-        );
-    }
-    if !matches!(
-        game.platform,
-        library::Platform::Pc | library::Platform::Ps4
-    ) {
-        bail!("оффлайн-загрузка поддерживает только PC и PS4");
-    }
-    {
-        let mut downloads = state.source_downloads.lock().unwrap();
-        if let Some(status) = downloads.get(id) {
-            match status {
-                SourceDownloadStatus::Downloading { .. } => bail!("эта игра уже скачивается"),
-                SourceDownloadStatus::Installed { .. } => bail!("эта игра уже скачана"),
-                SourceDownloadStatus::Failed { .. } => {}
-            }
-        }
-        downloads.insert(
-            id.to_string(),
-            SourceDownloadStatus::Downloading {
-                received: 0,
-                total: 0,
-            },
+            "встроенный загрузчик поддерживает magnet-ссылки и открытые \
+             HTTPS-источники (GitHub / GitLab / Codeberg); эта ссылка пока \
+             не поддерживается"
         );
     }
     let root = match game.platform {
         library::Platform::Pc => PathBuf::from("games/pc"),
         library::Platform::Ps4 => PathBuf::from("roms/ps4"),
-        library::Platform::Nes => bail!("NES-загрузка отключена"),
+        library::Platform::Nes => PathBuf::from("roms/nes"),
     };
-    let destination = unique_download_dir(&root, &game.title);
+    let mut resumed_destination = None;
+    let mut initial_received = 0;
+    let mut initial_total = 0;
+    {
+        // Lock order is always controls -> downloads to keep pause/resume and
+        // start from racing each other.
+        let mut controls = state.source_controls.lock().unwrap();
+        let mut downloads = state.source_downloads.lock().unwrap();
+        let existing = downloads.get(id).cloned();
+        if let Some(status) = existing {
+            match status {
+                SourceDownloadStatus::Downloading { .. } => bail!("эта игра уже скачивается"),
+                SourceDownloadStatus::Installed { .. } => bail!("эта игра уже скачана"),
+                SourceDownloadStatus::Paused {
+                    received,
+                    total,
+                    path,
+                } => {
+                    initial_received = received;
+                    initial_total = total;
+                    if let Some(control) = controls.get(id) {
+                        if control.commands.send(DownloadControl::Resume).is_ok() {
+                            downloads.insert(
+                                id.to_string(),
+                                SourceDownloadStatus::Downloading { received, total },
+                            );
+                            eprintln!("ui: source download resumed {id}");
+                            return Ok(());
+                        }
+                    }
+                    // No live session (for example after an app restart):
+                    // start again, but reuse the old folder when possible.
+                    resumed_destination = path
+                        .map(PathBuf::from)
+                        .filter(|candidate| candidate.is_dir());
+                }
+                SourceDownloadStatus::Failed { path, .. } => {
+                    resumed_destination = path
+                        .map(PathBuf::from)
+                        .filter(|candidate| candidate.is_dir());
+                }
+            }
+        }
+        controls.remove(id);
+        downloads.insert(
+            id.to_string(),
+            SourceDownloadStatus::Downloading {
+                received: initial_received,
+                total: initial_total,
+            },
+        );
+    }
+    let destination =
+        resumed_destination.unwrap_or_else(|| unique_download_dir(&root, &game.title));
+    let _ = std::fs::create_dir_all(&destination);
+    let _ = std::fs::write(destination.join(".orbita-incomplete"), b"");
+    let (commands, mut control_rx) = mpsc::channel();
+    if sources::is_magnet_uri(&uri) {
+        state.source_controls.lock().unwrap().insert(
+            id.to_string(),
+            SourceControl {
+                commands,
+                path: destination.clone(),
+            },
+        );
+    }
     let state = Arc::clone(state);
     let id = id.to_string();
-    thread::spawn(
-        move || match download_source_game(&state, &id, &game, &uri, &destination) {
+    thread::spawn(move || {
+        let result = download_source_game(&state, &id, &game, &uri, &destination, &mut control_rx);
+        state.source_controls.lock().unwrap().remove(&id);
+        match result {
             Ok((launch, game_id)) => {
+                let _ = std::fs::remove_file(destination.join(".orbita-incomplete"));
+                let _ = std::fs::write(destination.join(".orbita-source-complete"), b"");
                 rescan_games(&state);
+                if game.platform == library::Platform::Nes {
+                    enqueue_cover(&state, &game_id);
+                }
                 let status = SourceDownloadStatus::Installed {
                     path: launch.display().to_string(),
                     game_id,
@@ -1348,16 +1911,48 @@ fn start_source_download(state: &Arc<AppState>, id: &str) -> Result<()> {
             }
             Err(error) => {
                 eprintln!("ui: source download failed for {}: {error:#}", game.title);
-                let _ = std::fs::remove_dir_all(&destination);
                 state.source_downloads.lock().unwrap().insert(
                     id,
                     SourceDownloadStatus::Failed {
                         error: format!("{error:#}"),
+                        path: Some(destination.display().to_string()),
                     },
                 );
             }
+        }
+    });
+    Ok(())
+}
+
+/// Pause a running source download. The background thread keeps the librqbit
+/// session and the partial files alive, so `start_source_download` can resume
+/// it from the exact byte position.
+fn pause_source_download(state: &Arc<AppState>, id: &str) -> Result<()> {
+    let controls = state.source_controls.lock().unwrap();
+    let mut downloads = state.source_downloads.lock().unwrap();
+    let status = downloads.get(id).cloned().context("загрузка не найдена")?;
+    let (received, total) = match status {
+        SourceDownloadStatus::Downloading { received, total } => (received, total),
+        SourceDownloadStatus::Paused { .. } => bail!("загрузка уже приостановлена"),
+        SourceDownloadStatus::Installed { .. } => bail!("игра уже скачана"),
+        SourceDownloadStatus::Failed { .. } => bail!("загрузка уже завершилась с ошибкой"),
+    };
+    let control = controls
+        .get(id)
+        .context("эта загрузка не поддерживает паузу")?;
+    control
+        .commands
+        .send(DownloadControl::Pause)
+        .context("торрент-загрузка уже завершилась")?;
+    downloads.insert(
+        id.to_string(),
+        SourceDownloadStatus::Paused {
+            received,
+            total,
+            path: Some(control.path.display().to_string()),
         },
     );
+    eprintln!("ui: source download paused {id} at {received}/{total} bytes");
     Ok(())
 }
 
@@ -1367,7 +1962,34 @@ fn download_source_game(
     game: &sources::SourceGame,
     uri: &str,
     destination: &Path,
+    control: &mut Receiver<DownloadControl>,
 ) -> Result<(PathBuf, String)> {
+    if sources::is_magnet_uri(uri) {
+        let marker = destination.join(".orbita-torrent-complete");
+        let mut files = Vec::new();
+        collect_files(destination, 0, &mut files);
+        if marker.is_file() && !files.is_empty() {
+            eprintln!(
+                "ui: torrent already downloaded, retrying import from {}",
+                destination.display()
+            );
+        } else {
+            download_torrent_source(state, id, uri, destination, control)?;
+            let _ = std::fs::write(&marker, uri.as_bytes());
+        }
+    } else {
+        download_http_source(state, id, game, uri, destination)?;
+    }
+    finalize_source_download(game, destination)
+}
+
+fn download_http_source(
+    state: &Arc<AppState>,
+    id: &str,
+    game: &sources::SourceGame,
+    uri: &str,
+    destination: &Path,
+) -> Result<()> {
     const MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(20))
@@ -1385,13 +2007,19 @@ fn download_source_game(
     if total > MAX_BYTES {
         bail!("файл слишком большой для встроенного загрузчика");
     }
-    let temp = std::env::temp_dir().join(format!(
-        "orbita-source-{}-{}.part",
-        sanitize_component(id),
-        std::process::id()
-    ));
     std::fs::create_dir_all(destination)
         .with_context(|| format!("cannot create {}", destination.display()))?;
+    let filename = url::Url::parse(uri)
+        .ok()
+        .and_then(|url| {
+            url.path_segments()
+                .and_then(|segments| segments.last())
+                .map(str::to_string)
+        })
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| format!("{}.bin", sanitize_component(&game.title)));
+    let target = destination.join(sanitize_component(&filename));
+    let temp = destination.join(".orbita-download.part");
     let mut output =
         File::create(&temp).with_context(|| format!("cannot create {}", temp.display()))?;
     let mut reader = response.into_reader();
@@ -1421,6 +2049,12 @@ fn download_source_game(
     }
     output.flush()?;
     drop(output);
+    if received == 0 {
+        let _ = std::fs::remove_file(&temp);
+        bail!("сервер вернул пустой файл");
+    }
+    std::fs::rename(&temp, &target)
+        .with_context(|| format!("cannot write {}", target.display()))?;
     state.source_downloads.lock().unwrap().insert(
         id.to_string(),
         SourceDownloadStatus::Downloading {
@@ -1428,62 +2062,254 @@ fn download_source_game(
             total: total.max(received),
         },
     );
+    eprintln!("ui: downloaded {} bytes to {}", received, target.display());
+    Ok(())
+}
 
-    let lower = url::Url::parse(uri)
-        .ok()
-        .map(|url| url.path().to_lowercase())
-        .unwrap_or_default();
-    let extract_result = if lower.ends_with(".zip") {
-        run_extract("unzip", &["-q", "-o"], &temp, destination)
-    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        run_tar(&["-xzf"], &temp, destination)
-    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
-        run_tar(&["-xJf"], &temp, destination)
-    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
-        run_tar(&["-xjf"], &temp, destination)
-    } else if lower.ends_with(".tar") {
-        run_tar(&["-xf"], &temp, destination)
-    } else if lower.ends_with(".7z") {
-        run_7z(&temp, destination)
-    } else if lower.ends_with(".rar") {
-        run_unrar(&temp, destination)
-    } else if lower.ends_with(".pkg") {
-        bail!("PS4 .pkg пока не поддерживается — нужен архив с eboot.bin")
-    } else {
-        let filename = url::Url::parse(uri)
-            .ok()
-            .and_then(|url| {
-                url.path_segments()
-                    .and_then(|segments| segments.last())
-                    .map(str::to_string)
-            })
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| format!("{}.bin", sanitize_component(&game.title)));
-        let target = destination.join(sanitize_component(&filename));
-        std::fs::copy(&temp, &target)
-            .with_context(|| format!("cannot write {}", target.display()))?;
-        if target.extension().and_then(|value| value.to_str()) != Some("bin") {
-            let _ = make_executable(&target);
+fn download_torrent_source(
+    state: &Arc<AppState>,
+    id: &str,
+    uri: &str,
+    destination: &Path,
+    control: &mut Receiver<DownloadControl>,
+) -> Result<()> {
+    torrent::download(uri, destination, control, |received, total| {
+        let mut downloads = state.source_downloads.lock().unwrap();
+        let paused_path = match downloads.get(id) {
+            Some(SourceDownloadStatus::Installed { .. }) => return,
+            // The pause command was accepted but the torrent loop is still
+            // reporting the final byte count; keep the paused status.
+            Some(SourceDownloadStatus::Paused { path, .. }) => Some(path.clone()),
+            _ => None,
+        };
+        if let Some(path) = paused_path {
+            downloads.insert(
+                id.to_string(),
+                SourceDownloadStatus::Paused {
+                    received,
+                    total,
+                    path,
+                },
+            );
+        } else {
+            downloads.insert(
+                id.to_string(),
+                SourceDownloadStatus::Downloading { received, total },
+            );
         }
-        Ok(())
-    };
-    let _ = std::fs::remove_file(&temp);
-    extract_result?;
+    })
+}
 
+fn finalize_source_download(
+    game: &sources::SourceGame,
+    destination: &Path,
+) -> Result<(PathBuf, String)> {
     match game.platform {
         library::Platform::Pc => {
-            let launcher = ensure_pc_launcher(destination)?;
-            let game_id = library::id_for(&launcher);
-            Ok((launcher, game_id))
+            for _ in 0..3 {
+                prepare_pc_download(destination);
+                if let Ok(launcher) = ensure_pc_launcher(destination) {
+                    // The library scanner may prefer an AppImage over the
+                    // generated start.sh wrapper. Use the scanner's candidate
+                    // so the status id matches the scanned game.
+                    let launch = library::pc_launch_path(destination).unwrap_or(launcher);
+                    let game_id = library::id_for(&launch);
+                    return Ok((launch, game_id));
+                }
+                if !extract_one_archive(destination)? {
+                    break;
+                }
+            }
+            prepare_pc_download(destination);
+            if find_file_with_extension(destination, "iso").is_some() {
+                bail!(
+                    "в загрузке лежит ISO-образ; встроенный запуск образов пока \
+                     не поддерживается — нужна папка с исполняемым файлом"
+                );
+            }
+            if let Some(setup) = library::find_repack_setup(destination) {
+                eprintln!(
+                    "ui: downloaded repack installer {}; it can be installed from the library",
+                    setup.display()
+                );
+                let game_id = library::id_for(&setup);
+                return Ok((setup, game_id));
+            }
+            let launcher = ensure_pc_launcher(destination).context(
+                "в загрузке не найден исполняемый файл игры. Если это репак или \
+                 установщик (setup.exe), установи игру и добавь установленный \
+                 .exe через «Настройки → Добавить игру»; если это архив — \
+                 проверь, что установлены unzip / 7z / unrar",
+            )?;
+            let launch = library::pc_launch_path(destination).unwrap_or(launcher);
+            let game_id = library::id_for(&launch);
+            Ok((launch, game_id))
         }
         library::Platform::Ps4 => {
-            let eboot = find_named_file(destination, "eboot.bin")
-                .context("в архиве нет eboot.bin; PS4 .pkg пока не поддерживается")?;
-            let game_id = library::id_for(&eboot);
-            Ok((eboot, game_id))
+            for _ in 0..3 {
+                if let Some(eboot) = find_named_file(destination, "eboot.bin") {
+                    let game_id = library::id_for(&eboot);
+                    return Ok((eboot, game_id));
+                }
+                if !extract_one_archive(destination)? {
+                    break;
+                }
+            }
+            if find_file_with_extension(destination, "pkg").is_some() {
+                bail!(
+                    "PS4 .pkg пока не поддерживается — нужен архив или папка \
+                     с eboot.bin"
+                );
+            }
+            bail!("в загрузке не найден eboot.bin")
         }
-        library::Platform::Nes => bail!("NES-загрузка отключена"),
+        library::Platform::Nes => {
+            for _ in 0..3 {
+                if let Some(rom) = find_file_with_extension(destination, "nes") {
+                    let mapper =
+                        store::rom_mapper(&rom).context("скачанный .nes не является iNES ROM")?;
+                    if mapper > 3 {
+                        eprintln!(
+                            "ui: warning: {} uses mapper {mapper}, it will be marked unverified",
+                            rom.display()
+                        );
+                    }
+                    let game_id = library::id_for(&rom);
+                    return Ok((rom, game_id));
+                }
+                if !extract_one_archive(destination)? {
+                    break;
+                }
+            }
+            bail!("в загрузке не найден .nes ROM")
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+enum ArchiveKind {
+    Zip,
+    SevenZip,
+    Rar,
+    Tar(&'static [&'static str]),
+}
+
+fn archive_kind(path: &Path) -> Option<ArchiveKind> {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if name.ends_with(".zip") {
+        Some(ArchiveKind::Zip)
+    } else if name.ends_with(".7z") {
+        Some(ArchiveKind::SevenZip)
+    } else if name.ends_with(".rar") {
+        Some(ArchiveKind::Rar)
+    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        Some(ArchiveKind::Tar(&["-xzf"]))
+    } else if name.ends_with(".tar.xz") || name.ends_with(".txz") {
+        Some(ArchiveKind::Tar(&["-xJf"]))
+    } else if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") {
+        Some(ArchiveKind::Tar(&["-xjf"]))
+    } else if name.ends_with(".tar") {
+        Some(ArchiveKind::Tar(&["-xf"]))
+    } else {
+        None
+    }
+}
+
+/// Extract the largest archive that is still present in the download folder.
+/// Returns `false` when there is nothing left to unpack.
+fn extract_one_archive(destination: &Path) -> Result<bool> {
+    let mut files = Vec::new();
+    collect_files(destination, 0, &mut files);
+    let mut archives: Vec<(u64, PathBuf)> = files
+        .into_iter()
+        .filter(|path| archive_kind(path).is_some())
+        .map(|path| {
+            let size = std::fs::metadata(&path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            (size, path)
+        })
+        .collect();
+    archives.sort_by(|left, right| right.0.cmp(&left.0));
+    for (_, archive) in archives {
+        let Some(kind) = archive_kind(&archive) else {
+            continue;
+        };
+        let result = match kind {
+            ArchiveKind::Zip => run_extract("unzip", &["-q", "-o"], &archive, destination),
+            ArchiveKind::SevenZip => run_7z(&archive, destination),
+            ArchiveKind::Rar => run_unrar(&archive, destination),
+            ArchiveKind::Tar(flags) => run_tar(flags, &archive, destination),
+        };
+        match result {
+            Ok(()) => {
+                eprintln!("ui: extracted {}", archive.display());
+                let _ = std::fs::remove_file(&archive);
+                return Ok(true);
+            }
+            Err(error) => {
+                eprintln!("ui: cannot extract {}: {error:#}", archive.display());
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn find_file_with_extension(root: &Path, extension: &str) -> Option<PathBuf> {
+    let mut files = Vec::new();
+    collect_files(root, 0, &mut files);
+    files
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .map(|value| value.eq_ignore_ascii_case(extension))
+                .unwrap_or(false)
+        })
+        .max_by_key(|path| {
+            std::fs::metadata(path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
+        })
+}
+
+/// Torrents do not preserve the Unix executable bit. Make native binaries and
+/// launch scripts runnable before `ensure_pc_launcher` looks for them.
+fn prepare_pc_download(root: &Path) {
+    let mut files = Vec::new();
+    collect_files(root, 0, &mut files);
+    for path in files {
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if name.ends_with(".so") || name.ends_with(".dll") {
+            continue;
+        }
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let launchable = matches!(extension.as_str(), "sh" | "appimage" | "exe")
+            || name == "apprun"
+            || is_elf_binary(&path);
+        if launchable {
+            let _ = make_executable(&path);
+        }
+    }
+}
+
+fn is_elf_binary(path: &Path) -> bool {
+    let mut header = [0u8; 4];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .map(|_| &header == b"\x7fELF")
+        .unwrap_or(false)
 }
 
 fn run_tar(flags: &[&str], archive: &Path, destination: &Path) -> Result<()> {
@@ -1532,12 +2358,13 @@ fn run_extract_command(mut command: Command, name: &str) -> Result<()> {
 
 fn ensure_pc_launcher(destination: &Path) -> Result<PathBuf> {
     let direct = destination.join("start.sh");
-    if direct.is_file() {
+    if direct.is_file() && !library::is_installer_script(&direct) {
         let _ = make_executable(&direct);
         return Ok(direct);
     }
     let binary =
         find_pc_binary(destination).context("в архиве не найден исполняемый файл для PC")?;
+    let _ = make_executable(&binary);
     let relative = binary.strip_prefix(destination).unwrap_or(&binary);
     let parent = relative.parent().unwrap_or(Path::new(""));
     let name = relative
@@ -1580,7 +2407,8 @@ fn find_pc_binary(root: &Path) -> Option<PathBuf> {
             ) || name.contains("srv")
                 || name.contains("server")
                 || name.contains("crash")
-                || name.contains("unins")
+                || library::is_installer_name(&name)
+                || library::is_installer_script(path)
             {
                 return false;
             }
@@ -1603,8 +2431,14 @@ fn find_pc_binary(root: &Path) -> Option<PathBuf> {
             if name.len() >= 3 && root.to_string_lossy().to_lowercase().contains(&name) {
                 score += 20;
             }
-            if matches!(extension.as_str(), "appimage" | "sh" | "exe") {
-                score += 15;
+            match extension.as_str() {
+                "appimage" => score += 30,
+                "exe" => score += 25,
+                "sh" => score += 10,
+                _ => {}
+            }
+            if name == "apprun" {
+                score += 20;
             }
             if is_executable(path) {
                 score += 5;
@@ -1832,34 +2666,32 @@ fn find_game(
     file: Option<&str>,
     platform: Option<library::Platform>,
 ) -> Option<library::GameInfo> {
-    state
-        .games
-        .lock()
-        .unwrap()
+    let games = state.games.lock().unwrap();
+    if let Some(id) = id {
+        if let Some(game) = games.iter().find(|game| game.id == id) {
+            return Some(game.clone());
+        }
+    }
+    let Some(file) = file else {
+        return None;
+    };
+    let matches: Vec<&library::GameInfo> = games
         .iter()
-        .find(|game| {
-            if let Some(id) = id {
-                if game.id == id {
-                    return true;
-                }
-            }
-            if let Some(file) = file {
-                if platform
-                    .map(|value| value != game.platform)
-                    .unwrap_or(false)
-                {
-                    return false;
-                }
-                return game
+        .filter(|game| {
+            !platform
+                .map(|value| value != game.platform)
+                .unwrap_or(false)
+                && game
                     .path
                     .file_name()
                     .and_then(|value| value.to_str())
                     .map(|name| name == file)
-                    .unwrap_or(false);
-            }
-            false
+                    .unwrap_or(false)
         })
-        .cloned()
+        .collect();
+    // Multiple repacks/installers share the file name `setup.exe`. Falling
+    // back to the first one would launch the wrong game.
+    (matches.len() == 1).then(|| matches[0].clone())
 }
 
 fn launch_game(
@@ -1876,6 +2708,12 @@ fn launch_game(
     let game = game.context("игра не найдена — обнови библиотеку")?;
     if game.unverified {
         bail!("игра помечена как unverified: формат файла не поддерживается");
+    }
+    if game.incomplete {
+        bail!(
+            "загрузка не завершена: дождись окончания скачивания или продолжи её \
+             в каталоге"
+        );
     }
     let runner_config = state.runners.lock().unwrap().clone();
     let runner = runners::for_platform(&runner_config, game.platform)
@@ -2207,4 +3045,460 @@ fn launch_browser(url: &str) -> Option<Child> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod catalog_search_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn local_game(
+        id: &str,
+        title: &str,
+        platform: library::Platform,
+        file: &str,
+    ) -> library::GameInfo {
+        library::GameInfo {
+            id: id.into(),
+            title: title.into(),
+            platform,
+            path: PathBuf::from(format!("/tmp/{file}")),
+            root: PathBuf::from("/tmp/games"),
+            cover: None,
+            background: None,
+            size_kb: 1024,
+            unverified: false,
+            manual: false,
+            runner: None,
+            serial: None,
+            mapper_id: None,
+            mapper_name: None,
+            prg_kb: 0,
+            chr_kb: 0,
+            battery: false,
+            installer: false,
+            incomplete: false,
+            proton_prefix: None,
+        }
+    }
+
+    fn remote_game(
+        id: &str,
+        title: &str,
+        platform: library::Platform,
+        uri: Option<&str>,
+    ) -> sources::SourceGame {
+        sources::SourceGame {
+            id: id.into(),
+            source_id: "source-test".into(),
+            source_name: "Test Source".into(),
+            title: title.into(),
+            platform,
+            magnet: uri
+                .filter(|uri| uri.starts_with("magnet:"))
+                .map(str::to_string),
+            download_uri: uri.map(str::to_string),
+            file_size: "1 GB".into(),
+            upload_date: None,
+        }
+    }
+
+    #[test]
+    fn normalization_handles_case_yo_and_spaces() {
+        assert_eq!(search_normalize("  ЁЛКА   На  Луне "), "елка на луне");
+        assert_eq!(
+            search_tokens("  ЁЛКА   на луне "),
+            vec!["елка", "на", "луне"]
+        );
+
+        let local = vec![local_game(
+            "yo",
+            "Ёлка: Зимняя Сказка",
+            library::Platform::Nes,
+            "elka.nes",
+        )];
+        let items = merged_catalog_search_items(&local, &[], &HashMap::new());
+        let (page, total) = search_catalog_items(&items, "  ёЛКА   сказка ", None, 0, 20);
+        assert_eq!(total, 1);
+        assert_eq!(page[0].title(), "Ёлка: Зимняя Сказка");
+    }
+
+    #[test]
+    fn matcher_requires_all_words_in_any_order() {
+        let local = vec![local_game(
+            "contra",
+            "Battletoads & Contra",
+            library::Platform::Nes,
+            "contra.nes",
+        )];
+        let items = merged_catalog_search_items(&local, &[], &HashMap::new());
+        let (page, total) = search_catalog_items(&items, "contra BATTLEtoads", None, 0, 20);
+        assert_eq!(total, 1);
+        assert_eq!(page[0].title(), "Battletoads & Contra");
+        let (_, total) = search_catalog_items(&items, "contra missing", None, 0, 20);
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn finds_game_from_the_middle_of_a_large_manifest() {
+        let mut remote: Vec<sources::SourceGame> = (0..2000)
+            .map(|index| {
+                remote_game(
+                    &format!("bulk-{index}"),
+                    &format!("Bulk Game {index:04}"),
+                    library::Platform::Pc,
+                    None,
+                )
+            })
+            .collect();
+        remote[1234] = remote_game(
+            "needle",
+            "Needle in a Haystack",
+            library::Platform::Pc,
+            Some("magnet:?xt=urn:btih:needle"),
+        );
+        let items = merged_catalog_search_items(&[], &remote, &HashMap::new());
+        let (page, total) = search_catalog_items(&items, "haystack needle", None, 0, 30);
+        assert_eq!(total, 1);
+        assert_eq!(page[0].title(), "Needle in a Haystack");
+    }
+
+    #[test]
+    fn local_and_source_titles_are_deduplicated() {
+        let local = vec![local_game(
+            "local-factorio",
+            "Factorio",
+            library::Platform::Pc,
+            "Factorio/start.sh",
+        )];
+        let remote = vec![
+            remote_game(
+                "src-factorio",
+                "factorio",
+                library::Platform::Pc,
+                Some("magnet:?xt=urn:btih:factorio"),
+            ),
+            remote_game(
+                "src-satisfactory",
+                "Satisfactory",
+                library::Platform::Pc,
+                Some("magnet:?xt=urn:btih:satisfactory"),
+            ),
+        ];
+        let items = merged_catalog_search_items(&local, &remote, &HashMap::new());
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| search_normalize(item.title()) == "factorio")
+                .count(),
+            1
+        );
+        let (page, total) = search_catalog_items(&items, "factorio", None, 0, 20);
+        assert_eq!(total, 1);
+        let json = page[0].to_catalog_json(&[], &HashMap::new());
+        assert_eq!(json["id"], "local-factorio");
+        assert_eq!(json["remote"], false);
+        assert_eq!(json["status"], "installed");
+        assert_eq!(json["game_id"], "local-factorio");
+    }
+
+    #[test]
+    fn builtin_store_wins_over_a_source_with_the_same_title() {
+        let remote = vec![remote_game(
+            "src-nova",
+            "Nova The Squirrel",
+            library::Platform::Nes,
+            Some("magnet:?xt=urn:btih:nova"),
+        )];
+        let items = merged_catalog_search_items(&[], &remote, &HashMap::new());
+        let (page, total) = search_catalog_items(&items, "nova squirrel", None, 0, 20);
+        assert_eq!(total, 1);
+        let json = page[0].to_catalog_json(&[], &HashMap::new());
+        assert_eq!(json["id"], "nova");
+        assert_eq!(json["remote"], false);
+    }
+
+    #[test]
+    fn platform_filter_and_pagination_work() {
+        let remote: Vec<sources::SourceGame> = (0..10)
+            .map(|index| {
+                remote_game(
+                    &format!("match-{index}"),
+                    &format!("Match Game {index:02}"),
+                    if index < 6 {
+                        library::Platform::Nes
+                    } else {
+                        library::Platform::Ps4
+                    },
+                    None,
+                )
+            })
+            .collect();
+        let items = merged_catalog_search_items(&[], &remote, &HashMap::new());
+        let (all, total) = search_catalog_items(&items, "match game", None, 0, 100);
+        assert_eq!(total, 10);
+        assert_eq!(all.len(), 10);
+
+        let (page, total) =
+            search_catalog_items(&items, "match game", Some(library::Platform::Nes), 4, 2);
+        assert_eq!(total, 6);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].title(), "Match Game 04");
+        assert_eq!(page[1].title(), "Match Game 05");
+
+        let (ps4, total) =
+            search_catalog_items(&items, "match game", Some(library::Platform::Ps4), 0, 10);
+        assert_eq!(total, 4);
+        assert!(ps4
+            .iter()
+            .all(|item| item.platform() == library::Platform::Ps4));
+    }
+
+    #[test]
+    fn result_json_keeps_source_fields() {
+        let remote = vec![remote_game(
+            "src-1",
+            "Torrent Game",
+            library::Platform::Pc,
+            Some("magnet:?xt=urn:btih:abc"),
+        )];
+        let items = merged_catalog_search_items(&[], &remote, &HashMap::new());
+        let (page, total) = search_catalog_items(&items, "torrent", None, 0, 20);
+        assert_eq!(total, 1);
+        let json = page[0].to_catalog_json(&[], &HashMap::new());
+        assert_eq!(json["id"], "src-1");
+        assert_eq!(json["remote"], true);
+        assert_eq!(json["source_name"], "Test Source");
+        assert_eq!(json["downloadable"], true);
+        assert_eq!(json["torrent"], true);
+        assert_eq!(json["status"], "remote");
+    }
+
+    #[test]
+    fn local_search_uses_file_and_serial() {
+        let mut game = local_game(
+            "mystery",
+            "Mystery Title",
+            library::Platform::Nes,
+            "secret-file.nes",
+        );
+        game.serial = Some("ABC-123".into());
+        let local = vec![game];
+        let items = merged_catalog_search_items(&local, &[], &HashMap::new());
+        let (_, by_file) = search_catalog_items(&items, "secret-file", None, 0, 20);
+        assert_eq!(by_file, 1);
+        let (_, by_serial) = search_catalog_items(&items, "abc-123", None, 0, 20);
+        assert_eq!(by_serial, 1);
+    }
+}
+
+#[cfg(test)]
+mod download_finalize_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_source(platform: library::Platform) -> sources::SourceGame {
+        sources::SourceGame {
+            id: "src-test".into(),
+            source_id: "source-test".into(),
+            source_name: "Test".into(),
+            title: "Test Game".into(),
+            platform,
+            magnet: None,
+            download_uri: None,
+            file_size: String::new(),
+            upload_date: None,
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path =
+            std::env::temp_dir().join(format!("orbita-ui-{name}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn paused_download_status_serializes() {
+        let value = serde_json::to_value(SourceDownloadStatus::Paused {
+            received: 512,
+            total: 2048,
+            path: Some("/tmp/game".into()),
+        })
+        .unwrap();
+        assert_eq!(value["status"], "paused");
+        assert_eq!(value["received"], 512);
+        assert_eq!(value["total"], 2048);
+        assert_eq!(value["path"], "/tmp/game");
+    }
+
+    #[test]
+    fn paused_source_item_keeps_progress() {
+        let game = test_source(library::Platform::Pc);
+        let status = SourceDownloadStatus::Paused {
+            received: 512,
+            total: 2048,
+            path: Some("/tmp/game".into()),
+        };
+        let value = source_store_item_json(&game, Some(&status));
+        assert_eq!(value["status"], "paused");
+        let progress = value["progress"].as_f64().unwrap();
+        assert!((progress - 0.25).abs() < f64::EPSILON);
+        assert_eq!(value["installed"], false);
+    }
+
+    #[test]
+    fn pc_download_is_detected() {
+        let dir = temp_dir("pc");
+        std::fs::write(dir.join("start.sh"), "#!/bin/sh\n").unwrap();
+        let (launch, _) =
+            finalize_source_download(&test_source(library::Platform::Pc), &dir).unwrap();
+        assert_eq!(launch.file_name().unwrap(), "start.sh");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pc_download_uses_the_scanned_launcher() {
+        let dir = temp_dir("pc-appimage");
+        std::fs::write(dir.join("start.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(dir.join("game.AppImage"), b"\x7fELF").unwrap();
+        let (launch, _) =
+            finalize_source_download(&test_source(library::Platform::Pc), &dir).unwrap();
+        assert_eq!(launch.file_name().unwrap(), "game.AppImage");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pc_repack_is_detected_as_an_installer() {
+        let dir = temp_dir("pc-repack");
+        std::fs::write(dir.join("setup.exe"), b"MZ").unwrap();
+        std::fs::write(dir.join("fg-01.bin"), b"data").unwrap();
+        let (launch, game_id) =
+            finalize_source_download(&test_source(library::Platform::Pc), &dir).unwrap();
+        assert_eq!(launch.file_name().unwrap(), "setup.exe");
+        assert_eq!(game_id, library::id_for(&launch));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ps4_download_is_detected() {
+        let dir = temp_dir("ps4");
+        std::fs::write(dir.join("eboot.bin"), b"fake").unwrap();
+        let (launch, _) =
+            finalize_source_download(&test_source(library::Platform::Ps4), &dir).unwrap();
+        assert_eq!(launch.file_name().unwrap(), "eboot.bin");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nes_download_is_detected() {
+        let dir = temp_dir("nes");
+        let mut rom = vec![0u8; 16 + 16384];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = 1;
+        std::fs::write(dir.join("game.nes"), rom).unwrap();
+        let (launch, _) =
+            finalize_source_download(&test_source(library::Platform::Nes), &dir).unwrap();
+        assert_eq!(launch.file_name().unwrap(), "game.nes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn torrent_binaries_get_the_executable_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("exec");
+        let binary = dir.join("game");
+        std::fs::write(&binary, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        prepare_pc_download(&dir);
+        let mode = std::fs::metadata(&binary).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_labels_are_parsed() {
+        assert_eq!(parse_size_label("405 MB"), Some(405 * 1024 * 1024));
+        assert_eq!(
+            parse_size_label("1.5 GB"),
+            Some((1.5 * 1024.0 * 1024.0 * 1024.0) as u64)
+        );
+        assert_eq!(parse_size_label("512KB"), Some(512 * 1024));
+        assert_eq!(parse_size_label("—"), None);
+    }
+
+    #[test]
+    fn release_tags_are_normalized() {
+        assert_eq!(
+            normalized_title("Anomaly Agent [Portable]"),
+            "anomaly agent"
+        );
+        assert_eq!(
+            normalized_title("Adorable Adventures [RePack]"),
+            "adorable adventures"
+        );
+        assert_eq!(normalized_title("ANIMAL WELL"), "animal well");
+        assert_eq!(normalized_title("Ёлка [Архив]"), "елка");
+    }
+
+    #[test]
+    fn source_titles_match_short_folder_titles() {
+        let mut expected = std::collections::HashMap::new();
+        expected.insert("adorable adventures".to_string(), 4u64);
+        expected.insert("112 operator".to_string(), 3u64);
+        expected.insert("animal well".to_string(), 2u64);
+        assert_eq!(expected_for_title(&expected, "Adorable"), Some(4));
+        assert_eq!(expected_for_title(&expected, "Operator 112"), Some(3));
+        assert_eq!(expected_for_title(&expected, "Animal Well"), Some(2));
+    }
+
+    #[test]
+    fn incomplete_portable_folder_is_detected() {
+        let dir = temp_dir("incomplete");
+        let launch = dir.join("start.sh");
+        std::fs::write(&launch, b"x").unwrap();
+        let mut games = vec![library::GameInfo {
+            id: "test".into(),
+            title: "Thing".into(),
+            platform: library::Platform::Pc,
+            path: launch,
+            root: dir.clone(),
+            cover: None,
+            background: None,
+            size_kb: 1,
+            unverified: false,
+            manual: false,
+            runner: None,
+            serial: None,
+            mapper_id: None,
+            mapper_name: None,
+            prg_kb: 0,
+            chr_kb: 0,
+            battery: false,
+            installer: false,
+            incomplete: false,
+            proton_prefix: None,
+        }];
+        let runtime = sources::SourcesRuntime {
+            config: sources::SourcesConfig::default(),
+            games: vec![sources::SourceGame {
+                id: "src".into(),
+                source_id: "source".into(),
+                source_name: "Source".into(),
+                title: "Thing [Portable]".into(),
+                platform: library::Platform::Pc,
+                magnet: None,
+                download_uri: None,
+                file_size: "1 MB".into(),
+                upload_date: None,
+            }],
+        };
+        mark_incomplete_from_sources(&mut games, &runtime);
+        assert!(games[0].incomplete);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

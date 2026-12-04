@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, backgroundFor, coverFor } from "./api";
 import { copyToClipboard } from "./clipboard";
 import SourcesSettings from "./SourcesSettings";
+import StorageTab from "./StorageTab";
 import orbitaLogo from "./assets/orbita-logo.jpg";
 import orbitaMark from "./assets/orbita-mark.jpg";
 import {
@@ -19,6 +20,7 @@ import {
 const TABS = [
   { id: "games", label: "Игры" },
   { id: "catalog", label: "Каталог" },
+  { id: "storage", label: "Хранилище" },
   { id: "settings", label: "Настройки" },
 ];
 
@@ -43,6 +45,57 @@ function platformLabel(platform) {
 
 function sourceLink(item) {
   return item?.download_uri || item?.magnet || null;
+}
+
+function applySourceDownload(item, download) {
+  if (!item?.remote || !download) return item;
+  if (download.status === "downloading") {
+    return {
+      ...item,
+      status: "downloading",
+      progress:
+        download.total > 0
+          ? Math.min(1, download.received / download.total)
+          : 0,
+      installed: false,
+      error: null,
+    };
+  }
+  if (download.status === "paused") {
+    return {
+      ...item,
+      status: "paused",
+      progress:
+        download.total > 0
+          ? Math.min(1, download.received / download.total)
+          : item.progress || 0,
+      installed: false,
+      error: null,
+    };
+  }
+  if (download.status === "installed") {
+    const file = download.path ? download.path.split("/").pop() : item.file;
+    return {
+      ...item,
+      status: "installed",
+      installed: true,
+      progress: 1,
+      game_id: download.game_id || item.game_id,
+      file,
+      installer: item.installer || /^setup/i.test(file || ""),
+      error: null,
+    };
+  }
+  if (download.status === "failed") {
+    return {
+      ...item,
+      status: "failed",
+      progress: 0,
+      installed: false,
+      error: download.error || "Ошибка загрузки",
+    };
+  }
+  return item;
 }
 
 function platformMeta(item, tab) {
@@ -439,6 +492,12 @@ function Carousel({ items, selected, onSelect, onActivate, catalog = false }) {
           const index = start + localIndex;
           const active = index === selected;
           const status = item.status;
+          const downloading = status === "downloading";
+          const paused = status === "paused";
+          const rawProgress = Number(item.progress);
+          const progress = Number.isFinite(rawProgress)
+            ? Math.min(1, Math.max(0, rawProgress))
+            : 0;
           return (
             <button
               key={`${item.id}-${index}`}
@@ -460,11 +519,25 @@ function Carousel({ items, selected, onSelect, onActivate, catalog = false }) {
               }}
             >
               <Art url={item.cover} title={displayTitle(item.title)} />
+              {downloading || paused ? (
+                <span
+                  className={`card-progress ${paused ? "is-paused" : ""}`}
+                  aria-hidden="true"
+                >
+                  <i style={{ width: `${Math.round(progress * 100)}%` }} />
+                </span>
+              ) : null}
               <span
                 className={`card-platform platform-${item.platform || "nes"}`}
               >
                 {platformLabel(item.platform)}
               </span>
+              {item.installer ? (
+                <span className="card-installer">Репак</span>
+              ) : null}
+              {item.incomplete ? (
+                <span className="card-incomplete">Не завершено</span>
+              ) : null}
               {item.unverified ? (
                 <span className="card-unverified" title="Формат не проверен">
                   unverified
@@ -476,11 +549,6 @@ function Carousel({ items, selected, onSelect, onActivate, catalog = false }) {
               {catalog ? (
                 <span className={`card-status ${status}`}>
                   {status === "installed" ? <CheckIcon /> : null}
-                  {status === "downloading" ? (
-                    <span className="card-progress">
-                      <i style={{ width: `${Math.round(item.progress * 100)}%` }} />
-                    </span>
-                  ) : null}
                   {status === "failed" ? <b>!</b> : null}
                 </span>
               ) : null}
@@ -532,10 +600,12 @@ function Menu({
           <div className="menu-note">
             <p>{item.description}</p>
             <span>
-              {item.author} · {item.genre}
+              {[item.author, item.genre].filter(Boolean).join(" · ")}
               {item.remote
                 ? " · ссылка из источника"
-                : " · только freeware / homebrew"}
+                : item.library
+                  ? " · локальная игра"
+                  : " · только freeware / homebrew"}
             </span>
           </div>
         ) : null}
@@ -550,7 +620,12 @@ function Menu({
             <span>{platformMeta(game, "games")}</span>
             {game.remote ? (
               <span className="remote-note">
-                источник: {game.source_name} · magnet
+                источник: {game.source_name} · {game.torrent ? "torrent" : "ссылка"}
+              </span>
+            ) : null}
+            {game.installer ? (
+              <span className="remote-note">
+                репак · запустит установщик, после установки игра появится в библиотеке
               </span>
             ) : null}
             {game.manual ? <span className="menu-manual">добавлено вручную</span> : null}
@@ -604,6 +679,8 @@ function SearchOverlay({
   onQuery,
   results,
   index,
+  total = 0,
+  loading = false,
   onMove,
   onHover,
   onSelect,
@@ -611,7 +688,8 @@ function SearchOverlay({
   inputRef,
 }) {
   const catalog = scope === "catalog";
-  const placeholder = catalog ? "Поиск в каталоге" : "Поиск игр";
+  const placeholder = catalog ? "Поиск по всему каталогу" : "Поиск игр";
+  const showCount = query.trim().length > 0 && total > 0;
 
   const handleKeyDown = (event) => {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -665,13 +743,32 @@ function SearchOverlay({
             onChange={(event) => onQuery(event.target.value)}
             onKeyDown={handleKeyDown}
           />
+          {loading ? (
+            <span className="search-count" aria-live="polite">
+              Поиск…
+            </span>
+          ) : showCount ? (
+            <span className="search-count" aria-live="polite">
+              Найдено {total}
+            </span>
+          ) : null}
         </div>
         {results.length ? (
           <div className="search-results" role="listbox" aria-label="Результаты поиска">
             {results.map((result, rowIndex) => {
               const item = result.item;
               const meta = catalog
-                ? [item.author, item.genre, item.size].filter(Boolean).join(" · ")
+                ? [
+                    platformLabel(item.platform),
+                    item.source_name,
+                    item.author && item.author !== item.source_name
+                      ? item.author
+                      : "",
+                    item.genre,
+                    item.size,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
                 : platformMeta(item, "games");
               return (
                 <button
@@ -694,7 +791,9 @@ function SearchOverlay({
             })}
           </div>
         ) : (
-          <div className="search-empty">Ничего не найдено</div>
+          <div className="search-empty">
+            {loading ? "Ищем игры…" : "Ничего не найдено"}
+          </div>
         )}
       </div>
     </div>
@@ -1153,79 +1252,63 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [searchIndex, setSearchIndex] = useState(0);
+  const [catalogSearch, setCatalogSearch] = useState(null);
+  const [catalogSearchView, setCatalogSearchView] = useState(null);
+  const [searchLoading, setSearchLoading] = useState(false);
   const clock = useClock();
   const padEnabled = !new URLSearchParams(window.location.search).has("nopad");
   const toastTimer = useRef(0);
   const prevRunning = useRef(false);
   const prevStatus = useRef(new Map());
   const searchInputRef = useRef(null);
+  const catalogSearchViewRef = useRef(null);
   const libraryGeneration = useRef(0);
   const catalogLoading = useRef(false);
   const notifiedInstalled = useRef(new Set());
 
   const displayGames = useMemo(
     () =>
-      games.map((game) => ({
-        ...game,
-        cover: coverFor(game),
-        background: backgroundFor(game),
-      })),
-    [games],
+      games.map((game) =>
+        applySourceDownload(
+          {
+            ...game,
+            cover: coverFor(game),
+            background: backgroundFor(game),
+          },
+          sourceDownloads[game.id],
+        ),
+      ),
+    [games, sourceDownloads],
   );
   const selectedGame = displayGames[gameIndex] || null;
   const gameByFile = useMemo(
     () => new Map(displayGames.map((game) => [game.file, game])),
     [displayGames],
   );
+  const catalogItems = catalogSearchView ? catalogSearchView.items : catalog;
+  const catalogById = useMemo(
+    () => new Map(catalog.map((item) => [item.id, item])),
+    [catalog],
+  );
   const displayCatalog = useMemo(
     () =>
-      catalog.map((item) => {
-        const installedGame = item.installed
-          ? gameByFile.get(item.file)
+      catalogItems.map((item) => {
+        // Built-in store items keep their live status while a pinned search
+        // result is shown. Source downloads are applied from sourceDownloads.
+        const live = item.remote ? null : catalogById.get(item.id);
+        const merged = live ? { ...item, ...live } : item;
+        const installedGame = merged.installed
+          ? gameByFile.get(merged.file)
           : null;
-        const value = {
-          ...item,
-          cover: installedGame?.cover || coverFor(item),
-        };
-        const download = sourceDownloads[item.id];
-        if (!item.remote || !download) return value;
-        if (download.status === "downloading") {
-          return {
-            ...value,
-            status: "downloading",
-            progress:
-              download.total > 0
-                ? Math.min(1, download.received / download.total)
-                : 0,
-            installed: false,
-            error: null,
-          };
-        }
-        if (download.status === "installed") {
-          return {
-            ...value,
-            status: "installed",
-            installed: true,
-            progress: 1,
-            game_id: download.game_id || value.game_id,
-            file: download.path
-              ? download.path.split("/").pop()
-              : value.file,
-            error: null,
-          };
-        }
-        if (download.status === "failed") {
-          return {
-            ...value,
-            status: "failed",
-            progress: 0,
-            installed: false,
-            error: download.error || "Ошибка загрузки",
-          };
-        }
-        return value;
+        return applySourceDownload(
+          {
+            ...merged,
+            cover: installedGame?.cover || coverFor(merged),
+          },
+          sourceDownloads[merged.id],
+        );
       }),
-    [catalog, gameByFile, sourceDownloads],
+    [catalogItems, catalogById, gameByFile, sourceDownloads],
   );
   const selectedItem = displayCatalog[catalogIndex] || null;
   const activeItem = tab === "catalog" ? selectedItem : selectedGame;
@@ -1235,9 +1318,24 @@ export default function App() {
       : selectedGame?.background || selectedGame?.cover;
   const ambientTitle = displayTitle(activeItem?.title) || "Orbita";
   const searchScope = tab === "catalog" ? "catalog" : "games";
+  const catalogQuery = searchScope === "catalog" ? query.trim() : "";
+  const catalogServerActive = searchOpen && catalogQuery.length > 0;
+  const catalogServerReady =
+    catalogServerActive && catalogSearch?.query === catalogQuery;
+  const catalogServerResults = useMemo(
+    () => (catalogServerReady ? catalogSearch.results : []),
+    [catalogServerReady, catalogSearch],
+  );
+  const catalogServerTotal = catalogServerReady ? catalogSearch.total : 0;
 
   const searchResults = useMemo(() => {
     if (!searchOpen) return [];
+    if (searchScope === "catalog" && catalogServerActive) {
+      return catalogServerResults.map((item, sourceIndex) => ({
+        item,
+        sourceIndex,
+      }));
+    }
     const source = searchScope === "catalog" ? displayCatalog : displayGames;
     const needle = normalizeSearch(query.trim());
     const limit = needle ? 8 : 6;
@@ -1256,7 +1354,26 @@ export default function App() {
       }
     }
     return matches;
-  }, [searchOpen, searchScope, displayGames, displayCatalog, query]);
+  }, [
+    searchOpen,
+    searchScope,
+    catalogServerActive,
+    catalogServerResults,
+    displayGames,
+    displayCatalog,
+    query,
+  ]);
+
+  useEffect(() => {
+    catalogSearchViewRef.current = catalogSearchView;
+  }, [catalogSearchView]);
+
+  useEffect(() => {
+    setCatalogIndex((current) => {
+      const next = clamp(current, 0, Math.max(0, displayCatalog.length - 1));
+      return next === current ? current : next;
+    });
+  }, [displayCatalog.length]);
 
   useEffect(() => {
     if (!searchOpen) return undefined;
@@ -1280,6 +1397,36 @@ export default function App() {
     window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 3400);
   }, []);
+
+  useEffect(() => {
+    if (!catalogServerActive) {
+      setCatalogSearch(null);
+      setSearchLoading(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setSearchLoading(true);
+    const id = window.setTimeout(async () => {
+      try {
+        const data = await api.searchCatalog(catalogQuery, 30);
+        if (cancelled) return;
+        const results = Array.isArray(data?.results) ? data.results : [];
+        setCatalogSearch({
+          query: catalogQuery,
+          results,
+          total: Number.isFinite(data?.total) ? data.total : results.length,
+        });
+      } catch (error) {
+        if (!cancelled) showToast(error.message);
+      } finally {
+        if (!cancelled) setSearchLoading(false);
+      }
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(id);
+    };
+  }, [catalogServerActive, catalogQuery, showToast]);
 
   const loadGames = useCallback(
     async (platform = platformFilter) => {
@@ -1333,6 +1480,7 @@ export default function App() {
   );
 
   const loadCatalog = useCallback(async () => {
+    setCatalogSearchView(null);
     const data = await api.store(0, GAMES_PAGE_SIZE);
     const items = data.items || [];
     setCatalog(items);
@@ -1476,6 +1624,7 @@ export default function App() {
 
   useEffect(() => {
     if (tab !== "catalog") return;
+    if (catalogSearchView || searchOpen) return;
     if (catalog.length === 0 || catalog.length >= catalogTotal) return;
     if (catalogIndex < catalog.length - 6) return;
     loadMoreCatalog();
@@ -1484,6 +1633,8 @@ export default function App() {
     catalog.length,
     catalogTotal,
     catalogIndex,
+    catalogSearchView,
+    searchOpen,
     loadMoreCatalog,
   ]);
 
@@ -1504,7 +1655,9 @@ export default function App() {
   }, [bootPhase]);
 
   useEffect(() => {
-    if (tab === "settings") {
+    if (tab === "storage") {
+      document.title = "Хранилище — Orbita";
+    } else if (tab === "settings") {
       document.title = "Настройки — Orbita";
     } else {
       document.title = activeItem?.title
@@ -1656,6 +1809,11 @@ export default function App() {
         setRunningPlatform(state.platform || null);
         if (prevRunning.current && !state.running) {
           window.focus();
+          try {
+            await api.refresh();
+          } catch {
+            /* rescan is best-effort */
+          }
           await loadGames(platformFilter);
           showToast("Игра завершена");
         }
@@ -1677,11 +1835,13 @@ export default function App() {
       if (tab === "games" && games.length) {
         setGameIndex((index) => clamp(index + delta, 0, games.length - 1));
       }
-      if (tab === "catalog" && catalog.length) {
-        setCatalogIndex((index) => clamp(index + delta, 0, catalog.length - 1));
+      if (tab === "catalog" && displayCatalog.length) {
+        setCatalogIndex((index) =>
+          clamp(index + delta, 0, displayCatalog.length - 1),
+        );
       }
     },
-    [tab, games.length, catalog.length],
+    [tab, games.length, displayCatalog.length],
   );
 
   const selectIndex = useCallback(
@@ -1690,16 +1850,25 @@ export default function App() {
         setGameIndex(clamp(index, 0, Math.max(0, games.length - 1)));
       }
       if (tab === "catalog") {
-        setCatalogIndex(clamp(index, 0, Math.max(0, catalog.length - 1)));
+        setCatalogIndex(
+          clamp(index, 0, Math.max(0, displayCatalog.length - 1)),
+        );
       }
     },
-    [tab, games.length, catalog.length],
+    [tab, games.length, displayCatalog.length],
   );
 
   const openSearch = useCallback(() => {
     setMenuOpen(false);
     setQuery("");
     setSearchIndex(0);
+    setCatalogSearch(null);
+    setSearchLoading(false);
+    if (catalogSearchViewRef.current) {
+      catalogSearchViewRef.current = null;
+      setCatalogSearchView(null);
+      setCatalogIndex(0);
+    }
     setSearchOpen(true);
   }, []);
 
@@ -1707,6 +1876,8 @@ export default function App() {
     setSearchOpen(false);
     setQuery("");
     setSearchIndex(0);
+    setCatalogSearch(null);
+    setSearchLoading(false);
   }, []);
 
   const changeQuery = useCallback((value) => {
@@ -1728,14 +1899,35 @@ export default function App() {
       const result = searchResults[index];
       if (!result) return;
       if (searchScope === "catalog") {
-        setCatalogIndex(result.sourceIndex);
+        if (catalogServerReady) {
+          // Keep the server result set as the active carousel so the chosen
+          // game from deep in the manifest is immediately visible.
+          setCatalogSearchView({
+            items: catalogServerResults,
+            total: catalogServerTotal,
+            query: catalogQuery,
+          });
+          setCatalogIndex(index);
+        } else {
+          setCatalogIndex(result.sourceIndex);
+        }
       } else {
         setGameIndex(result.sourceIndex);
-        if (tab === "settings") setTab("games");
+        if (tab === "settings" || tab === "storage") setTab("games");
       }
       closeSearch();
     },
-    [searchResults, searchIndex, searchScope, tab, closeSearch],
+    [
+      searchResults,
+      searchIndex,
+      searchScope,
+      tab,
+      closeSearch,
+      catalogServerReady,
+      catalogServerResults,
+      catalogServerTotal,
+      catalogQuery,
+    ],
   );
 
   const toggleSearch = useCallback(() => {
@@ -1776,10 +1968,6 @@ export default function App() {
   const launch = useCallback(
     async (game) => {
       if (!game || busy) return;
-      if (game.remote) {
-        await copyMagnet(game);
-        return;
-      }
       if (game.unverified) {
         showToast("Игра помечена unverified и пока не запускается");
         return;
@@ -1805,7 +1993,7 @@ export default function App() {
         setBusy(false);
       }
     },
-    [busy, running, showToast, copyMagnet],
+    [busy, running, showToast],
   );
 
   const download = useCallback(
@@ -1835,18 +2023,66 @@ export default function App() {
   const startSourceDownload = useCallback(
     async (item) => {
       if (!item?.id) return;
+      const resuming = item.status === "paused";
       try {
         await api.startSourceDownload(item.id);
-        setSourceDownloads((current) => ({
-          ...current,
-          [item.id]: { status: "downloading", received: 0, total: 0 },
-        }));
-        showToast("Загрузка началась");
+        setSourceDownloads((current) => {
+          const previous = current[item.id];
+          return {
+            ...current,
+            [item.id]: {
+              ...(resuming && previous ? previous : { received: 0, total: 0 }),
+              status: "downloading",
+            },
+          };
+        });
+        showToast(
+          resuming
+            ? "Загрузка продолжается"
+            : item.torrent
+              ? "Торрент-загрузка началась"
+              : "Загрузка началась",
+        );
       } catch (error) {
         showToast(error.message);
       }
     },
     [showToast],
+  );
+
+  const cancelSourceDownload = useCallback(
+    async (item) => {
+      if (!item?.id) return;
+      try {
+        await api.cancelSourceDownload(item.id);
+        const paused = {
+          ...(sourceDownloads[item.id] || {}),
+          status: "paused",
+          received: sourceDownloads[item.id]?.received || 0,
+          total: sourceDownloads[item.id]?.total || 0,
+        };
+        setSourceDownloads((current) => ({
+          ...current,
+          [item.id]: paused,
+        }));
+        try {
+          const data = await api.sourceDownloads();
+          const server = data.downloads?.[item.id];
+          if (server?.status === "paused") {
+            setSourceDownloads((current) => ({
+              ...current,
+              [item.id]: { ...current[item.id], ...server },
+            }));
+          }
+        } catch {
+          /* the local paused state is still valid */
+        }
+        showToast("Загрузка приостановлена, прогресс сохранён");
+      } catch (error) {
+        showToast(error.message);
+      }
+    },
+    [showToast, sourceDownloads],
   );
 
   const activateSource = useCallback(
@@ -1879,7 +2115,7 @@ export default function App() {
     if (menuOpen || addOpen || running) return;
     if (tab === "games") {
       if (selectedGame?.remote) {
-        copyMagnet(selectedGame);
+        activateSource(selectedGame);
       } else {
         launch(selectedGame);
       }
@@ -1914,7 +2150,6 @@ export default function App() {
     selectedItem,
     launch,
     download,
-    copyMagnet,
     activateSource,
     showToast,
   ]);
@@ -2173,7 +2408,7 @@ export default function App() {
         back();
         return;
       }
-      if (tab === "settings") return;
+      if (tab === "settings" || tab === "storage") return;
       if (event.key === "ArrowLeft") {
         event.preventDefault();
         if (menuOpen) setMenuOpen(false);
@@ -2231,11 +2466,23 @@ export default function App() {
           icon: <DownloadIcon />,
         };
       }
+      if (selectedItem.status === "paused") {
+        return {
+          label: "Продолжить",
+          disabled: false,
+          icon: <PlayIcon />,
+          action: () => activateSource(selectedItem),
+        };
+      }
       if (selectedItem.status === "installed") {
         return {
-          label: running ? "Игра запущена" : "Играть",
+          label: running
+            ? "Игра запущена"
+            : selectedItem.installer
+              ? "Установить"
+              : "Играть",
           disabled: !!running,
-          icon: <PlayIcon />,
+          icon: selectedItem.installer ? <DownloadIcon /> : <PlayIcon />,
           action: () => activateSource(selectedItem),
         };
       }
@@ -2257,6 +2504,31 @@ export default function App() {
         disabled: !selectedItem.downloadable && !link,
         icon: <DownloadIcon />,
         action: () => activateSource(selectedItem),
+      };
+    }
+    if (selectedItem.status === undefined) {
+      if (selectedItem.incomplete) {
+        return {
+          label: "Загрузка не завершена",
+          disabled: true,
+          icon: <DownloadIcon />,
+        };
+      }
+      return {
+        label: running
+          ? "Игра запущена"
+          : selectedItem.installer
+            ? "Установить"
+            : "Играть",
+        disabled: !!running,
+        icon: selectedItem.installer ? <DownloadIcon /> : <PlayIcon />,
+        action: () =>
+          launch({
+            id: selectedItem.id,
+            file: selectedItem.file,
+            platform: selectedItem.platform || "pc",
+            title: selectedItem.title,
+          }),
       };
     }
     if (selectedItem.status === "downloading") {
@@ -2293,6 +2565,8 @@ export default function App() {
     };
   })();
 
+  const activeProgressItem = tab === "catalog" ? selectedItem : selectedGame;
+
   return (
     <div className="app">
       <div
@@ -2315,7 +2589,9 @@ export default function App() {
         running={running}
       />
 
-      {tab === "settings" ? (
+      {tab === "storage" ? (
+        <StorageTab onChanged={() => loadGames()} />
+      ) : tab === "settings" ? (
         <Settings
           settings={settings}
           dirs={dirs}
@@ -2368,27 +2644,71 @@ export default function App() {
                   {tab === "games" ? (
                     selectedGame?.remote ? (
                       <Cta
-                        onClick={() => copyMagnet(selectedGame)}
-                        disabled={busy || !sourceLink(selectedGame)}
-                        icon={<DownloadIcon />}
+                        onClick={() => activateSource(selectedGame)}
+                        disabled={
+                          busy ||
+                          (!selectedGame.downloadable &&
+                            !sourceLink(selectedGame)) ||
+                          selectedGame.status === "downloading" ||
+                          (selectedGame.status === "installed" && !!running)
+                        }
+                        icon={
+                          selectedGame.status === "installed" ||
+                          selectedGame.status === "paused" ? (
+                            <PlayIcon />
+                          ) : (
+                            <DownloadIcon />
+                          )
+                        }
                       >
-                        {sourceLink(selectedGame) ? "Скачать" : "Нет ссылки"}
+                        {selectedGame.status === "downloading"
+                          ? selectedGame.progress > 0
+                            ? `Загрузка ${Math.round(
+                                selectedGame.progress * 100,
+                              )}%`
+                            : "Скачивается…"
+                          : selectedGame.status === "paused"
+                            ? "Продолжить"
+                            : selectedGame.status === "installed"
+                              ? running
+                                ? "Игра запущена"
+                                : "Играть"
+                              : sourceLink(selectedGame)
+                                ? "Скачать"
+                                : "Нет ссылки"}
                       </Cta>
                     ) : (
                       <Cta
                         onClick={() => launch(selectedGame)}
-                        disabled={!!running || busy || !!selectedGame?.unverified}
-                        icon={<PlayIcon />}
+                        disabled={
+                          !!running ||
+                          busy ||
+                          !!selectedGame?.unverified ||
+                          !!selectedGame?.incomplete
+                        }
+                        icon={
+                          selectedGame?.installer ? (
+                            <DownloadIcon />
+                          ) : (
+                            <PlayIcon />
+                          )
+                        }
                       >
-                        {selectedGame?.unverified
-                          ? "Не поддерживается"
-                          : running
-                            ? `Игра запущена${
-                                runningPlatform
-                                  ? ` · ${platformLabel(runningPlatform)}`
-                                  : ""
-                              }`
-                            : "Играть"}
+                        {selectedGame?.incomplete
+                          ? "Загрузка не завершена"
+                          : selectedGame?.installer
+                            ? running
+                              ? "Установщик запущен"
+                              : "Установить"
+                            : selectedGame?.unverified
+                              ? "Не поддерживается"
+                              : running
+                                ? `Игра запущена${
+                                    runningPlatform
+                                      ? ` · ${platformLabel(runningPlatform)}`
+                                      : ""
+                                  }`
+                                : "Играть"}
                       </Cta>
                     )
                   ) : catalogAction ? (
@@ -2400,6 +2720,18 @@ export default function App() {
                       {catalogAction.label}
                     </Cta>
                   ) : null}
+                  {activeItem.remote &&
+                  activeItem.torrent &&
+                  activeItem.status === "downloading" ? (
+                    <button
+                      type="button"
+                      className="cta glass download-cancel"
+                      aria-label="Отменить загрузку"
+                      onClick={() => cancelSourceDownload(activeItem)}
+                    >
+                      <span>Отменить</span>
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className={`circle-button ${menuOpen ? "is-open" : ""}`}
@@ -2408,9 +2740,18 @@ export default function App() {
                   >
                     <EllipsisIcon />
                   </button>
-                  {tab === "catalog" && selectedItem?.status === "downloading" ? (
-                    <span className="download-line">
-                      <i style={{ width: `${Math.round(selectedItem.progress * 100)}%` }} />
+                  {activeProgressItem?.status === "downloading" ||
+                  activeProgressItem?.status === "paused" ? (
+                    <span
+                      className={`download-line ${activeProgressItem.status}`}
+                    >
+                      <i
+                        style={{
+                          width: `${Math.round(
+                            (activeProgressItem.progress || 0) * 100,
+                          )}%`,
+                        }}
+                      />
                     </span>
                   ) : null}
                 </div>
@@ -2477,6 +2818,8 @@ export default function App() {
           onQuery={changeQuery}
           results={searchResults}
           index={searchIndex}
+          total={catalogServerActive ? catalogServerTotal : 0}
+          loading={catalogServerActive && searchLoading}
           onMove={moveSearchIndex}
           onHover={setSearchIndex}
           onSelect={selectSearchResult}

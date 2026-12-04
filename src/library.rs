@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use anyhow::{bail, Context, Result};
@@ -21,6 +22,8 @@ const MAX_DEPTH_PS4: usize = 5;
 const MAX_DEPTH_PC: usize = 4;
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
+#[cfg_attr(test, allow(dead_code))]
+static WINE_IMPORT_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Platform {
@@ -77,6 +80,15 @@ pub struct GameInfo {
     pub prg_kb: u64,
     pub chr_kb: u64,
     pub battery: bool,
+    /// A downloaded repack/installer: launching it runs the installer, not
+    /// the game itself. After installation the game is imported separately.
+    pub installer: bool,
+    /// Missing or partially downloaded files: do not launch this entry.
+    pub incomplete: bool,
+    /// Proton compat-data directory (`.../pfx` parent) for games installed
+    /// inside a Proton prefix. The launcher reuses it instead of creating a
+    /// fresh prefix.
+    pub proton_prefix: Option<String>,
 }
 
 impl GameInfo {
@@ -161,6 +173,8 @@ fn dedupe_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 
 /// Scan every platform plus manually added entries.
 pub fn scan(nes_dirs: &[PathBuf]) -> Vec<GameInfo> {
+    #[cfg(not(test))]
+    import_wine_games();
     let mut cache = ScanCache::load();
     let mut cache_dirty = false;
     let mut entries: HashMap<(Platform, String), GameInfo> = HashMap::new();
@@ -223,6 +237,9 @@ pub fn scan(nes_dirs: &[PathBuf]) -> Vec<GameInfo> {
             prg_kb: entry.prg_kb,
             chr_kb: entry.chr_kb,
             battery: entry.battery,
+            installer: false,
+            incomplete: false,
+            proton_prefix: None,
         };
         entries.insert((Platform::Nes, key), game);
     }
@@ -411,6 +428,9 @@ fn insert_ps4(dir: &Path, entries: &mut HashMap<(Platform, String), GameInfo>) {
         prg_kb: 0,
         chr_kb: 0,
         battery: false,
+        installer: false,
+        incomplete: false,
+        proton_prefix: None,
     };
     entries.insert((Platform::Ps4, canonical_string(&game.path)), game);
 }
@@ -443,6 +463,15 @@ fn walk_pc(
     }
     candidates.sort_by_key(|path| pc_priority(path));
 
+    if !is_root && candidates.is_empty() {
+        if let Some(setup) = find_repack_setup(dir) {
+            if has_repack_marker(dir) || !has_pc_candidate(dir, 0) {
+                insert_pc_installer(dir, &setup, entries);
+                return;
+            }
+        }
+    }
+
     if !candidates.is_empty() {
         if is_root {
             for launch in candidates {
@@ -458,6 +487,25 @@ fn walk_pc(
     for path in subdirs {
         walk_pc(&path, depth + 1, false, entries);
     }
+}
+
+/// The launch file the library scanner would pick for one downloaded game
+/// folder. Mirrors `walk_pc` so download status ids match scanned ids.
+pub fn pc_launch_path(dir: &Path) -> Option<PathBuf> {
+    let read = fs::read_dir(dir).ok()?;
+    let mut candidates = Vec::new();
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if skip_entry(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_file() && is_pc_candidate(&path) {
+            candidates.push(path);
+        }
+    }
+    candidates.sort_by_key(|path| pc_priority(path));
+    candidates.into_iter().next()
 }
 
 fn insert_pc(dir: &Path, launch: &Path, entries: &mut HashMap<(Platform, String), GameInfo>) {
@@ -482,6 +530,7 @@ fn insert_pc(dir: &Path, launch: &Path, entries: &mut HashMap<(Platform, String)
     let size_kb = fs::metadata(launch)
         .map(|metadata| metadata.len() / 1024)
         .unwrap_or(0);
+    let incomplete = is_incomplete_launch(dir, launch);
     let game = GameInfo {
         id: id_for(launch),
         title,
@@ -500,8 +549,118 @@ fn insert_pc(dir: &Path, launch: &Path, entries: &mut HashMap<(Platform, String)
         prg_kb: 0,
         chr_kb: 0,
         battery: false,
+        installer: false,
+        incomplete,
+        proton_prefix: None,
     };
     entries.insert((Platform::Pc, canonical_string(&game.path)), game);
+}
+
+/// A downloaded repack/installer is not a game, but it must still be visible
+/// and launchable: clicking it should run `setup.exe` once. After the
+/// installer exits, `import_wine_games` imports the installed game.
+fn insert_pc_installer(
+    dir: &Path,
+    setup: &Path,
+    entries: &mut HashMap<(Platform, String), GameInfo>,
+) {
+    let incomplete = is_incomplete_launch(dir, setup);
+    let game = GameInfo {
+        id: id_for(setup),
+        title: title_from_path(dir),
+        platform: Platform::Pc,
+        path: setup.to_path_buf(),
+        root: dir.to_path_buf(),
+        cover: discover_cover(dir),
+        background: None,
+        size_kb: top_level_size_kb(dir),
+        unverified: false,
+        manual: false,
+        runner: None,
+        serial: None,
+        mapper_id: None,
+        mapper_name: None,
+        prg_kb: 0,
+        chr_kb: 0,
+        battery: false,
+        installer: true,
+        incomplete,
+        proton_prefix: None,
+    };
+    entries.insert((Platform::Pc, canonical_string(&game.path)), game);
+}
+
+pub(crate) fn find_repack_setup(dir: &Path) -> Option<PathBuf> {
+    let read = fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<PathBuf> = read
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let is_setup = name == "setup.exe"
+                || (name.starts_with("setup") && name.ends_with(".exe"))
+                || name.contains("setup-fitgirl");
+            (entry.path().is_file() && is_setup).then(|| entry.path())
+        })
+        .collect();
+    candidates.sort_by_key(|path| {
+        (
+            path.file_name()
+                .map(|name| name.to_string_lossy().len())
+                .unwrap_or(0),
+            path.clone(),
+        )
+    });
+    candidates.into_iter().next()
+}
+
+fn has_repack_marker(dir: &Path) -> bool {
+    let Ok(read) = fs::read_dir(dir) else {
+        return false;
+    };
+    read.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        (name.starts_with("fg-") && name.ends_with(".bin"))
+            || name.contains("setup-fitgirl")
+            || (name.ends_with(".bin") && name.contains("setup"))
+    })
+}
+
+fn has_pc_candidate(dir: &Path, depth: usize) -> bool {
+    if depth > 3 {
+        return false;
+    }
+    let Ok(read) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if skip_entry(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_file() && is_pc_candidate(&path) {
+            return true;
+        }
+        if path.is_dir() && has_pc_candidate(&path, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn top_level_size_kb(dir: &Path) -> u64 {
+    let Ok(read) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in read.flatten() {
+        if let Ok(metadata) = entry.metadata() {
+            if metadata.is_file() {
+                total = total.saturating_add(metadata.len());
+            }
+        }
+    }
+    total / 1024
 }
 
 fn pc_priority(path: &Path) -> u8 {
@@ -512,8 +671,8 @@ fn pc_priority(path: &Path) -> u8 {
         .to_ascii_lowercase();
     match extension.as_str() {
         "appimage" => 0,
-        "sh" => 1,
-        "exe" => 2,
+        "exe" => 1,
+        "sh" => 2,
         _ if path
             .file_name()
             .and_then(|value| value.to_str())
@@ -526,6 +685,18 @@ fn pc_priority(path: &Path) -> u8 {
     }
 }
 
+/// A source download writes `.orbita-incomplete` into its destination until
+/// finalization succeeds. Zero-byte launchers are also treated as unfinished.
+fn is_incomplete_launch(root: &Path, launch: &Path) -> bool {
+    if root.join(".orbita-incomplete").exists() {
+        return true;
+    }
+    launch
+        .metadata()
+        .map(|metadata| metadata.len() == 0)
+        .unwrap_or(true)
+}
+
 fn is_pc_candidate(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -535,6 +706,9 @@ fn is_pc_candidate(path: &Path) -> bool {
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if is_installer_name(&name) || is_installer_script(path) {
+        return false;
+    }
     let extension = path
         .extension()
         .and_then(|value| value.to_str())
@@ -553,6 +727,59 @@ fn is_pc_candidate(path: &Path) -> bool {
         return is_executable(path);
     }
     false
+}
+
+/// Installer/uninstaller helpers are not games. This catches FitGirl/GOG/Inno
+/// Setup payloads such as `setup.exe`, `setup-fitgirl-01.exe`, `unins000.exe`,
+/// `UnityCrashHandler64.exe` and `QuickSFV.EXE`.
+pub(crate) fn is_installer_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("setup")
+        || name.contains("unins")
+        || name.contains("crashhandler")
+        || name.contains("quicksfv")
+        || name.starts_with("dxsetup")
+        || name.starts_with("dxwebsetup")
+        || name.starts_with("vcredist")
+        || name.starts_with("oalinst")
+        || name == "install.exe"
+}
+
+/// Orbita used to create `start.sh` wrappers for the first executable it
+/// found, including `setup.exe`. Ignore those stale wrappers and any similar
+/// installer scripts.
+pub(crate) fn is_installer_script(path: &Path) -> bool {
+    let is_script = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.eq_ignore_ascii_case("sh"))
+        .unwrap_or(false)
+        || path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map(|value| {
+                matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "start" | "run" | "start.sh" | "run.sh"
+                )
+            })
+            .unwrap_or(false);
+    if !is_script {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let text = text.to_ascii_lowercase();
+    if !text.contains("exec ") {
+        return false;
+    }
+    text.contains("setup.exe")
+        || text.contains("setup-fitgirl")
+        || text.contains("unins")
+        || text.contains("dxwebsetup")
+        || text.contains("vcredist")
+        || text.contains("quicksfv")
 }
 
 #[cfg(unix)]
@@ -721,6 +948,8 @@ struct ManualEntry {
     cover: Option<String>,
     #[serde(default)]
     runner: Option<String>,
+    #[serde(default)]
+    proton_prefix: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -729,6 +958,10 @@ struct ManualConfig {
     version: u32,
     #[serde(default)]
     games: Vec<ManualEntry>,
+    /// Canonical paths the user removed from the library. Wine auto-import
+    /// must not resurrect them on the next scan.
+    #[serde(default)]
+    ignored_wine: Vec<String>,
 }
 
 fn manual_version() -> u32 {
@@ -740,6 +973,7 @@ impl Default for ManualConfig {
         Self {
             version: manual_version(),
             games: Vec::new(),
+            ignored_wine: Vec::new(),
         }
     }
 }
@@ -757,6 +991,386 @@ fn load_manual() -> ManualConfig {
 
 fn save_manual(config: &ManualConfig) -> Result<()> {
     config::write_json_atomic(&manual_path(), config)
+}
+
+#[derive(Default)]
+struct WineUninstallEntry {
+    display_name: String,
+    install_location: String,
+    display_icon: Option<String>,
+}
+
+#[derive(Clone)]
+struct WinePrefix {
+    root: PathBuf,
+    drive_c: PathBuf,
+    /// Directory that contains `pfx` (Proton compat data root). `None` for
+    /// the classic `~/.wine` prefix.
+    compat: Option<PathBuf>,
+}
+
+fn wine_prefixes() -> Vec<WinePrefix> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let mut prefixes = Vec::new();
+    let mut seen = HashSet::new();
+    let wine = home.join(".wine");
+    if wine.is_dir() && seen.insert(wine.clone()) {
+        prefixes.push(WinePrefix {
+            root: wine.clone(),
+            drive_c: wine.join("drive_c"),
+            compat: None,
+        });
+    }
+    let base = home.join(".local/share/orbita/proton");
+    if let Ok(games) = fs::read_dir(&base) {
+        for game in games.flatten() {
+            let game_dir = game.path();
+            let direct = game_dir.join("pfx");
+            if direct.is_dir() && seen.insert(direct.clone()) {
+                prefixes.push(WinePrefix {
+                    root: direct.clone(),
+                    drive_c: direct.join("drive_c"),
+                    compat: Some(game_dir.clone()),
+                });
+            }
+            let Ok(versions) = fs::read_dir(&game_dir) else {
+                continue;
+            };
+            for version in versions.flatten() {
+                let pfx = version.path().join("pfx");
+                if pfx.is_dir() && seen.insert(pfx.clone()) {
+                    prefixes.push(WinePrefix {
+                        root: pfx.clone(),
+                        drive_c: pfx.join("drive_c"),
+                        compat: Some(version.path()),
+                    });
+                }
+            }
+        }
+    }
+    prefixes
+}
+
+/// Inno Setup (FitGirl, GOG, many repacks) writes an uninstall entry into the
+/// Wine/Proton registry. Import those installed games so they appear in Orbita
+/// even when the installer put them outside `games/pc`.
+#[cfg_attr(test, allow(dead_code))]
+fn import_wine_games() {
+    let _guard = WINE_IMPORT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let prefixes = wine_prefixes();
+    if prefixes.is_empty() {
+        return;
+    }
+    let library_roots = pc_dirs();
+    let mut manual = load_manual();
+    let ignored_before = manual.ignored_wine.len();
+    manual.ignored_wine.retain(|path| Path::new(path).exists());
+    let mut changed = manual.ignored_wine.len() != ignored_before;
+    let mut seen_paths: HashSet<String> = manual
+        .games
+        .iter()
+        .filter_map(|entry| {
+            Path::new(&entry.path)
+                .canonicalize()
+                .ok()
+                .map(|path| path.to_string_lossy().to_string())
+        })
+        .collect();
+
+    for prefix in prefixes {
+        for file in [prefix.root.join("system.reg"), prefix.root.join("user.reg")] {
+            let Ok(text) = fs::read_to_string(&file) else {
+                continue;
+            };
+            for entry in parse_wine_uninstall_entries(&text) {
+                let title = entry.display_name.trim();
+                if title.is_empty() {
+                    continue;
+                }
+                let lower_title = title.to_ascii_lowercase();
+                if lower_title == "wine"
+                    || lower_title.contains("wine mono")
+                    || lower_title.contains("wine gecko")
+                    || lower_title.contains("vcredist")
+                    || lower_title.contains("directx")
+                    || lower_title.contains("microsoft visual c++")
+                {
+                    continue;
+                }
+                let Some(install_dir) =
+                    wine_path_to_linux_with_prefix(&entry.install_location, &prefix)
+                else {
+                    continue;
+                };
+                if !install_dir.is_dir() {
+                    continue;
+                }
+                let lower_dir = install_dir.to_string_lossy().to_ascii_lowercase();
+                if lower_dir.contains("/windows")
+                    || lower_dir.contains("/programdata")
+                    || lower_dir.contains("/appdata")
+                {
+                    continue;
+                }
+                if prefix.compat.is_none() && lower_dir.contains("/program files") {
+                    continue;
+                }
+                let Some(launch) = find_wine_game_exe(
+                    &install_dir,
+                    entry.display_icon.as_deref(),
+                    title,
+                    Some(&prefix),
+                ) else {
+                    continue;
+                };
+                let canonical_launch = launch.canonicalize().unwrap_or_else(|_| launch.clone());
+                let canonical_key = canonical_launch.to_string_lossy().to_string();
+                if manual
+                    .ignored_wine
+                    .iter()
+                    .any(|ignored| ignored == &canonical_key)
+                {
+                    continue;
+                }
+                if seen_paths.contains(&canonical_key) {
+                    continue;
+                }
+                if library_roots.iter().any(|root| {
+                    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+                    canonical_launch.starts_with(canonical_root)
+                }) {
+                    continue;
+                }
+                manual.games.push(ManualEntry {
+                    title: title.to_string(),
+                    platform: Platform::Pc,
+                    path: launch.to_string_lossy().to_string(),
+                    cover: None,
+                    runner: None,
+                    proton_prefix: prefix
+                        .compat
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().to_string()),
+                });
+                seen_paths.insert(canonical_key);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        if let Err(error) = save_manual(&manual) {
+            eprintln!("library: cannot save imported Wine games: {error:#}");
+        }
+    }
+}
+
+fn parse_wine_uninstall_entries(text: &str) -> Vec<WineUninstallEntry> {
+    let mut result = Vec::new();
+    let mut current: Option<WineUninstallEntry> = None;
+    let mut in_uninstall = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            if let Some(end) = line.find(']') {
+                if let Some(entry) = current.take() {
+                    if in_uninstall && !entry.display_name.is_empty() {
+                        result.push(entry);
+                    }
+                }
+                let key = line[1..end].replace("\\\\", "\\").to_ascii_lowercase();
+                in_uninstall = key.contains("\\microsoft\\windows\\currentversion\\uninstall\\");
+                if in_uninstall {
+                    current = Some(WineUninstallEntry::default());
+                }
+                continue;
+            }
+        }
+        if !in_uninstall {
+            continue;
+        }
+        let Some((key, value)) = registry_pair(line) else {
+            continue;
+        };
+        let Some(entry) = current.as_mut() else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("DisplayName") {
+            entry.display_name = value;
+        } else if key.eq_ignore_ascii_case("InstallLocation") {
+            entry.install_location = value;
+        } else if key.eq_ignore_ascii_case("DisplayIcon") && !value.trim().is_empty() {
+            entry.display_icon = Some(value);
+        }
+    }
+    if let Some(entry) = current {
+        if !entry.display_name.is_empty() {
+            result.push(entry);
+        }
+    }
+    result
+}
+
+fn registry_pair(line: &str) -> Option<(&str, String)> {
+    let line = line.strip_prefix('"')?;
+    let (key, value) = line.split_once("\"=\"")?;
+    let value = value.strip_suffix('"')?;
+    Some((key, unescape_registry(value)))
+}
+
+fn unescape_registry(value: &str) -> String {
+    let mut output = String::new();
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            output.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('\\') => output.push('\\'),
+            Some('"') => output.push('"'),
+            Some('n') => output.push('\n'),
+            Some('r') => output.push('\r'),
+            Some('t') => output.push('\t'),
+            Some(other) => {
+                output.push('\\');
+                output.push(other);
+            }
+            None => output.push('\\'),
+        }
+    }
+    output
+}
+
+fn clean_wine_path(value: &str) -> &str {
+    let value = value.trim().trim_matches('"');
+    value.split(',').next().unwrap_or(value).trim()
+}
+
+fn wine_path_to_linux(value: &str) -> Option<PathBuf> {
+    let value = clean_wine_path(value);
+    if value.is_empty() {
+        return None;
+    }
+    if value.starts_with('/') {
+        return Some(PathBuf::from(value));
+    }
+    if !value.get(..2)?.eq_ignore_ascii_case("z:") {
+        return None;
+    }
+    let rest = value[2..].trim_start_matches(|character| character == '\\' || character == '/');
+    if rest.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(format!("/{}", rest.replace('\\', "/"))))
+}
+
+fn wine_path_to_linux_with_prefix(value: &str, prefix: &WinePrefix) -> Option<PathBuf> {
+    let value = clean_wine_path(value);
+    if value.is_empty() {
+        return None;
+    }
+    if value.starts_with('/') {
+        return Some(PathBuf::from(value));
+    }
+    if value.get(..2)?.eq_ignore_ascii_case("z:") {
+        return wine_path_to_linux(value);
+    }
+    if !value.get(..2)?.eq_ignore_ascii_case("c:") {
+        return None;
+    }
+    let rest = value[2..].trim_start_matches(|character| character == '\\' || character == '/');
+    if rest.is_empty() {
+        return None;
+    }
+    let candidate = prefix.drive_c.join(rest.replace('\\', "/"));
+    let canonical = candidate.canonicalize().ok()?;
+    let drive_c = prefix.drive_c.canonicalize().ok()?;
+    canonical.starts_with(drive_c).then_some(canonical)
+}
+
+fn find_wine_game_exe(
+    install_dir: &Path,
+    display_icon: Option<&str>,
+    title: &str,
+    prefix: Option<&WinePrefix>,
+) -> Option<PathBuf> {
+    if let Some(icon) = display_icon {
+        let icon_path = match prefix {
+            Some(prefix) => wine_path_to_linux_with_prefix(icon, prefix),
+            None => wine_path_to_linux(icon),
+        };
+        if let Some(path) = icon_path {
+            if path.is_file() && is_pc_candidate(&path) {
+                return Some(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect_wine_exe_candidates(install_dir, 0, &mut files);
+    files
+        .into_iter()
+        .max_by_key(|path| wine_exe_score(path, install_dir, title))
+}
+
+fn collect_wine_exe_candidates(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if skip_entry(&name) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "_redist" | "redist" | "redistributables" | "support"
+        ) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_wine_exe_candidates(&path, depth + 1, files);
+            continue;
+        }
+        if path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false)
+            && !is_installer_name(&name)
+        {
+            files.push(path);
+        }
+    }
+}
+
+fn wine_exe_score(path: &Path, root: &Path, title: &str) -> u64 {
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let title = title.to_ascii_lowercase();
+    let mut score = fs::metadata(path)
+        .map(|metadata| metadata.len().min(50_000_000))
+        .unwrap_or(0);
+    if !stem.is_empty() {
+        if title == stem || title.contains(&stem) || stem.contains(&title) {
+            score += 200_000_000;
+        }
+        if root.to_string_lossy().to_ascii_lowercase().contains(&stem) {
+            score += 100_000_000;
+        }
+    }
+    score
 }
 
 /// Add an arbitrary game from the UI. The launch path is normalized first:
@@ -803,6 +1417,7 @@ pub fn add_manual(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string),
+        proton_prefix: None,
     };
     let game = build_manual_game(entry.clone());
     let mut config = load_manual();
@@ -811,6 +1426,13 @@ pub fn add_manual(
         let existing_game = build_manual_game(existing.clone());
         existing_game.id != game.id
     });
+    let launch_key = game
+        .path
+        .canonicalize()
+        .unwrap_or_else(|_| game.path.clone())
+        .to_string_lossy()
+        .to_string();
+    config.ignored_wine.retain(|ignored| ignored != &launch_key);
     config.games.push(entry);
     save_manual(&config)?;
     Ok(game)
@@ -820,6 +1442,7 @@ pub fn add_manual(
 pub fn remove_manual(id: &str) -> Result<bool> {
     let mut config = load_manual();
     let before = config.games.len();
+    let mut removed_paths = Vec::new();
     config.games.retain(|entry| {
         let entry_id = entry
             .path
@@ -831,10 +1454,24 @@ pub fn remove_manual(id: &str) -> Result<bool> {
                     .unwrap_or_else(|_| PathBuf::from(&entry.path));
                 id_for(&launch)
             });
-        entry_id != id
+        if entry_id == id {
+            if !entry.path.trim().is_empty() {
+                let path = Path::new(&entry.path);
+                removed_paths.push(
+                    path.canonicalize()
+                        .unwrap_or_else(|_| path.to_path_buf())
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+            false
+        } else {
+            true
+        }
     });
     let removed = config.games.len() != before;
     if removed {
+        config.ignored_wine.extend(removed_paths);
         save_manual(&config)?;
     }
     Ok(removed)
@@ -959,6 +1596,7 @@ fn build_manual_game(mut entry: ManualEntry) -> GameInfo {
             entry.platform == Platform::Nes || !launch.exists(),
         ),
     };
+    let incomplete = !launch.exists();
     GameInfo {
         id: id_for(&launch),
         title: entry.title,
@@ -977,6 +1615,9 @@ fn build_manual_game(mut entry: ManualEntry) -> GameInfo {
         prg_kb,
         chr_kb,
         battery,
+        installer: false,
+        incomplete,
+        proton_prefix: entry.proton_prefix.clone(),
     }
 }
 
@@ -1021,5 +1662,100 @@ mod tests {
         let config = ManualConfig::default();
         assert_eq!(config.version, 1);
         assert!(config.games.is_empty());
+    }
+
+    #[test]
+    fn pc_launch_path_matches_scanner_priority() {
+        let dir = std::env::temp_dir().join(format!("orbita-pc-launch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("start.sh"), "#!/bin/sh\n").unwrap();
+        fs::write(dir.join("game.AppImage"), b"fake").unwrap();
+        let launch = pc_launch_path(&dir).unwrap();
+        assert_eq!(launch.file_name().unwrap(), "game.AppImage");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installer_files_are_not_games() {
+        let dir = std::env::temp_dir().join(format!("orbita-installer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("setup.exe"), b"setup").unwrap();
+        fs::write(
+            dir.join("start.sh"),
+            "#!/bin/sh\nexec './setup.exe' \"$@\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("6days.exe"), b"game").unwrap();
+        assert!(!is_pc_candidate(&dir.join("setup.exe")));
+        assert!(!is_pc_candidate(&dir.join("start.sh")));
+        assert!(is_pc_candidate(&dir.join("6days.exe")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wine_registry_finds_the_installed_game() {
+        let text = r#"
+[Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\6days_is1] 1796408297
+"DisplayName"="6days"
+"InstallLocation"="Z:\\home\\bogdashss\\sss\\6days\\"
+"DisplayIcon"="Z:\\home\\bogdashss\\sss\\6days\\6days.exe,0"
+"#;
+        let entries = parse_wine_uninstall_entries(text);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].display_name, "6days");
+        assert_eq!(
+            entries[0].install_location,
+            "Z:\\home\\bogdashss\\sss\\6days\\"
+        );
+        assert_eq!(
+            wine_path_to_linux(&entries[0].install_location).unwrap(),
+            PathBuf::from("/home/bogdashss/sss/6days")
+        );
+    }
+
+    #[test]
+    fn wine_game_exe_prefers_the_actual_game() {
+        let dir = std::env::temp_dir().join(format!("orbita-wine-game-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("setup.exe"), vec![0u8; 10]).unwrap();
+        fs::write(dir.join("unins000.exe"), vec![0u8; 10]).unwrap();
+        fs::write(dir.join("UnityCrashHandler64.exe"), vec![0u8; 10]).unwrap();
+        fs::write(dir.join("6days.exe"), vec![0u8; 100]).unwrap();
+        let launch = find_wine_game_exe(&dir, None, "6days", None).unwrap();
+        assert_eq!(launch.file_name().unwrap(), "6days.exe");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wine_c_path_resolves_inside_proton_prefix() {
+        let dir = std::env::temp_dir().join(format!("orbita-proton-prefix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pfx = dir.join("pfx");
+        let game_dir = pfx.join("drive_c/Games/Test");
+        fs::create_dir_all(&game_dir).unwrap();
+        let prefix = WinePrefix {
+            root: pfx.clone(),
+            drive_c: pfx.join("drive_c"),
+            compat: Some(dir.clone()),
+        };
+        let resolved = wine_path_to_linux_with_prefix("C:\\Games\\Test", &prefix).unwrap();
+        assert_eq!(resolved, game_dir.canonicalize().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repack_installer_is_detected() {
+        let dir = std::env::temp_dir().join(format!("orbita-repack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("setup.exe"), b"MZ").unwrap();
+        fs::write(dir.join("fg-01.bin"), b"data").unwrap();
+        let setup = find_repack_setup(&dir).unwrap();
+        assert_eq!(setup.file_name().unwrap(), "setup.exe");
+        assert!(has_repack_marker(&dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

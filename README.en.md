@@ -20,6 +20,10 @@ folder and binary name remain `emdendi`.
 - Headless mode for tests, PNG screenshots and WAV recording.
 - **Orbita UI**: a full-screen library with covers, an animated background,
   crossfades and a carousel; a catalog of free homebrew games with downloads.
+- Embedded BitTorrent client: magnet links from Hydra sources download with
+  progress and require no external program.
+- A Storage tab with disk usage and deletion for games, repacks and unfinished
+  downloads.
 - One NES / PS4 / PC library with platform badges and a platform filter.
 - Launch runners: the built-in NES core, ShadPS4 and a generic PC/Proton
   profile. Paths and arguments are editable in Settings.
@@ -141,8 +145,20 @@ PC. Sources are stored in `~/.config/orbita/sources.json`; downloaded manifests
 are cached in `~/.cache/orbita/sources/<id>.json`. Games from enabled sources
 appear in the Catalog; the Games tab shows only downloaded and locally added
 games. Titles that already exist locally are not duplicated in the catalog.
-In the catalog, a source game has a Download button that copies the first URI
-from `uris` — both `magnet:` and regular `http(s)://` links are supported.
+In the catalog and on the Games tab, a source game has a Download button:
+`magnet:` links are fetched by the embedded BitTorrent client (DHT and
+trackers, no external program needed), while direct HTTPS links use the
+built-in HTTP downloader. Files are saved to `games/pc`, `roms/ps4` or
+`roms/nes`; archives are unpacked automatically and the game is added to the
+local library after validation. While downloading, Cancel pauses the transfer
+and keeps the partial files; Continue resumes from the same point within the
+current Orbita session.
+
+FitGirl-style repacks with `setup.exe` appear in Games with a "Репак" badge and
+an Install button. When the installer exits, Orbita rescans Wine/Proton prefixes
+and adds the installed game automatically; the normal Play button then launches
+it. Portable builds (archives or folders without an installer) are unpacked and
+launched immediately.
 
 If the source host has a bot check, download the manifest manually and paste its
 contents into the source field, or use the "From JSON file" button. Local JSON
@@ -151,9 +167,9 @@ needs no network access.
 The **"Free PC source"** button adds a bundled Hydra manifest with the
 open-source game Teeworlds. The downloader fetches the archive, extracts it to
 `games/pc` (PC) or `roms/ps4` (PS4), validates a launcher / `eboot.bin`, and adds
-the game to the local library. Offline downloads are limited to direct HTTPS
-links from GitHub / GitLab / Codeberg; magnet links and arbitrary mirrors remain
-external links.
+the game to the local library. Offline downloads are limited to magnet links and
+direct HTTPS links from GitHub / GitLab / Codeberg; arbitrary HTTP mirrors remain
+external links. Seeding stops as soon as a torrent finishes.
 
 ## Controls
 
@@ -280,6 +296,7 @@ src/
   library.rs           NES/PS4/PC scanner, cache, manual library
   runners.rs           runners.json, {rom} templates and process launch
   sources.rs           Hydra sources, HTTP, cache and merging
+  torrent.rs           embedded BitTorrent downloader for magnet links
   games.rs             NES covers and cleanup
   saves.rs             battery-save paths and storage
   store.rs             freeware catalog and downloads

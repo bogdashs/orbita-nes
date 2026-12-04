@@ -6,7 +6,9 @@ mod library;
 mod runners;
 mod saves;
 mod sources;
+mod storage;
 mod store;
+mod torrent;
 mod ui_server;
 
 use std::env;

@@ -33,6 +33,12 @@ export const api = {
     ),
   store: (offset = 0, limit = 60) =>
     request(`/api/store?offset=${offset}&limit=${limit}`),
+  searchCatalog: (query, limit = 30, platform = "all") =>
+    request(
+      `/api/catalog/search?q=${encodeURIComponent(query)}&limit=${limit}${
+        platform && platform !== "all" ? `&platform=${platform}` : ""
+      }`,
+    ),
   state: () => request("/api/state"),
   settings: () => request("/api/settings"),
   saveSettings: (settings) =>
@@ -74,6 +80,11 @@ export const api = {
     }),
   startSourceDownload: (id) =>
     request("/api/sources/download", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+  cancelSourceDownload: (id) =>
+    request("/api/sources/cancel", {
       method: "POST",
       body: JSON.stringify({ id }),
     }),

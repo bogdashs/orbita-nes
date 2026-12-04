@@ -220,7 +220,11 @@ pub fn build_command(
     fullscreen: bool,
     mute: bool,
 ) -> Result<Command> {
-    let rom = game.path.to_string_lossy().to_string();
+    let rom_path = game
+        .path
+        .canonicalize()
+        .unwrap_or_else(|_| game.path.clone());
+    let rom = rom_path.to_string_lossy().to_string();
     let root = if game.root.is_dir() {
         game.root.clone()
     } else {
@@ -229,6 +233,7 @@ pub fn build_command(
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."))
     };
+    let root = root.canonicalize().unwrap_or(root);
     let root_text = root.to_string_lossy().to_string();
     let mut command;
 
@@ -251,7 +256,7 @@ pub fn build_command(
             command.arg(argument);
         }
         if !args.iter().any(|argument| argument == &rom) {
-            command.arg(&game.path);
+            command.arg(&rom_path);
         }
     } else {
         let raw_path = runner.path.trim();
@@ -432,6 +437,21 @@ mod command_tests {
         assert_eq!(command.get_program(), path.as_os_str());
         assert_eq!(command.get_args().count(), 0);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn builtin_nes_uses_absolute_rom_path() {
+        let relative = PathBuf::from("./Cargo.toml");
+        let game = game(Platform::Nes, relative.clone());
+        let command = build_command(&runner(Platform::Nes), &game, 3, false, false).unwrap();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().to_string())
+            .collect();
+        let absolute = relative.canonicalize().unwrap();
+        assert!(args
+            .iter()
+            .any(|argument| argument == &absolute.to_string_lossy()));
     }
 
     #[test]

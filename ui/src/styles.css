@@ -375,44 +375,76 @@ button:focus-visible {
   opacity: 0.45;
 }
 
+.platform-badge,
+.card-platform,
+.inline-platform {
+  --badge-color: rgba(255, 255, 255, 0.84);
+  --badge-border: rgba(255, 255, 255, 0.18);
+  --badge-bg: rgba(255, 255, 255, 0.07);
+  --badge-glow: rgba(255, 255, 255, 0.3);
+}
+
+.platform-badge.platform-ps4,
+.card-platform.platform-ps4,
+.inline-platform.platform-ps4 {
+  --badge-color: #cfddff;
+  --badge-border: rgba(155, 185, 255, 0.38);
+  --badge-bg: rgba(70, 100, 190, 0.24);
+  --badge-glow: rgba(150, 180, 255, 0.6);
+}
+
+.platform-badge.platform-pc,
+.card-platform.platform-pc,
+.inline-platform.platform-pc {
+  --badge-color: #c9f5df;
+  --badge-border: rgba(145, 240, 190, 0.3);
+  --badge-bg: rgba(55, 145, 105, 0.18);
+  --badge-glow: rgba(130, 245, 180, 0.5);
+}
+
+.platform-badge::before,
+.card-platform::before,
+.inline-platform::before {
+  width: 4px;
+  height: 4px;
+  flex: 0 0 4px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 8px var(--badge-glow);
+  content: "";
+  opacity: 0.8;
+}
+
 .platform-badge {
   display: inline-flex;
-  height: 20px;
+  height: 22px;
   align-items: center;
-  padding: 0 8px;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.08);
-  color: rgba(255, 255, 255, 0.82);
+  padding: 0 9px;
+  border: 1px solid var(--badge-border);
+  border-radius: 999px;
+  background: var(--badge-bg);
+  color: var(--badge-color);
   font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 0.12em;
+  font-weight: 650;
+  letter-spacing: 0.075em;
   line-height: 1;
   text-transform: uppercase;
-}
-
-.platform-badge.platform-ps4 {
-  border-color: rgba(160, 190, 255, 0.28);
-  color: rgba(205, 222, 255, 0.9);
-}
-
-.platform-badge.platform-pc {
-  border-color: rgba(180, 255, 210, 0.22);
-  color: rgba(214, 255, 230, 0.88);
+  backdrop-filter: blur(12px);
 }
 
 .platform-warning {
   display: inline-flex;
-  height: 20px;
+  height: 22px;
   align-items: center;
-  padding: 0 8px;
+  padding: 0 9px;
   border: 1px solid rgba(255, 190, 120, 0.3);
-  border-radius: 6px;
+  border-radius: 999px;
   background: rgba(255, 170, 80, 0.08);
   color: rgba(255, 210, 160, 0.88);
   font-size: 9px;
   font-weight: 600;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.05em;
   text-transform: lowercase;
 }
 
@@ -436,6 +468,14 @@ button:focus-visible {
   padding-left: 80px;
   will-change: transform;
   transition: transform 0.5s var(--ease);
+}
+
+/* Compensates cards removed from the front by the virtualized window. Width is
+   set inline from the global index; it must never shrink or transition. */
+.track-spacer {
+  flex: 0 0 auto;
+  align-self: center;
+  pointer-events: none;
 }
 
 .card {
@@ -473,18 +513,18 @@ button:focus-visible {
   bottom: 8px;
   left: 8px;
   display: inline-flex;
-  height: 17px;
+  height: 18px;
   align-items: center;
-  padding: 0 6px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  border-radius: 5px;
-  background: rgba(10, 12, 16, 0.62);
-  color: rgba(255, 255, 255, 0.78);
+  padding: 0 7px;
+  border: 1px solid var(--badge-border);
+  border-radius: 999px;
+  background: rgba(10, 12, 16, 0.66);
+  color: var(--badge-color);
   font-size: 8px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
+  font-weight: 650;
+  letter-spacing: 0.065em;
   line-height: 1;
-  backdrop-filter: blur(10px);
+  backdrop-filter: blur(12px);
 }
 
 .card-unverified {
@@ -492,11 +532,11 @@ button:focus-visible {
   top: 8px;
   right: 8px;
   display: inline-flex;
-  height: 17px;
+  height: 18px;
   align-items: center;
-  padding: 0 6px;
+  padding: 0 7px;
   border: 1px solid rgba(255, 190, 120, 0.28);
-  border-radius: 5px;
+  border-radius: 999px;
   background: rgba(10, 12, 16, 0.66);
   color: rgba(255, 205, 150, 0.86);
   font-size: 7px;
@@ -601,7 +641,7 @@ button:focus-visible {
 .fallback-title {
   position: absolute;
   right: 10px;
-  bottom: 9px;
+  bottom: 33px;
   left: 10px;
   display: -webkit-box;
   overflow: hidden;
@@ -672,6 +712,21 @@ button:focus-visible {
   bottom: 82px;
   width: min(720px, calc(100vw - 160px));
   animation: hero-in 0.36s ease both;
+}
+
+.hero-copy {
+  animation: hero-copy-in 0.28s var(--ease) both;
+}
+
+@keyframes hero-copy-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .hero h1 {
@@ -771,6 +826,11 @@ button:focus-visible {
   transform: translateY(-1px);
 }
 
+.circle-button.is-open {
+  background: rgba(255, 255, 255, 0.14);
+  transform: translateY(-1px);
+}
+
 .download-line {
   display: block;
   width: 220px;
@@ -856,18 +916,19 @@ button:focus-visible {
 
 .menu-note .inline-platform {
   display: inline-flex;
-  height: 17px;
+  height: 18px;
   align-items: center;
   margin-left: 8px;
-  padding: 0 6px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: 5px;
-  color: rgba(255, 255, 255, 0.7);
+  padding: 0 7px;
+  border: 1px solid var(--badge-border);
+  border-radius: 999px;
+  background: var(--badge-bg);
+  color: var(--badge-color);
   font-size: 8px;
   font-style: normal;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-  vertical-align: 2px;
+  font-weight: 650;
+  letter-spacing: 0.065em;
+  vertical-align: 1px;
 }
 
 .menu-manual {

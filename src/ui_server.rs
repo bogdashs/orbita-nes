@@ -19,6 +19,7 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use crate::games;
 use crate::library;
 use crate::runners;
+use crate::sources;
 use crate::store::{self, DownloadMsg};
 
 #[derive(RustEmbed)]
@@ -61,6 +62,8 @@ struct AppState {
     running: Mutex<Option<RunningGame>>,
     games: Mutex<Vec<library::GameInfo>>,
     runners: Mutex<runners::RunnerConfig>,
+    sources: Mutex<sources::SourcesRuntime>,
+    source_ops: Mutex<()>,
     cover_queue: Mutex<HashSet<String>>,
     cover_tx: Sender<games::GameInfo>,
     quit: AtomicBool,
@@ -83,6 +86,13 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
         .collect();
     let runner_config = runners::load();
     eprintln!("ui: runners config {}", runners::config_path().display());
+    let sources_runtime = sources::load_runtime();
+    eprintln!(
+        "ui: sources config {} ({} sources, {} remote games)",
+        sources::config_path().display(),
+        sources_runtime.config.sources.len(),
+        sources_runtime.games.len()
+    );
     let initial_games = library::scan(dirs);
     eprintln!("ui: {} games in library", initial_games.len());
     let (cover_tx, cover_rx) = mpsc::channel::<games::GameInfo>();
@@ -98,6 +108,8 @@ pub fn run(dirs: &[PathBuf], scale: u32, fullscreen: bool, mute: bool) -> Result
         running: Mutex::new(None),
         games: Mutex::new(initial_games),
         runners: Mutex::new(runner_config),
+        sources: Mutex::new(sources_runtime),
+        source_ops: Mutex::new(()),
         cover_queue: Mutex::new(HashSet::new()),
         cover_tx,
         quit: AtomicBool::new(false),
@@ -271,6 +283,100 @@ fn handle(mut request: Request, state: &Arc<AppState>) -> Result<()> {
     match (method.clone(), path.as_str()) {
         (Method::Get, "/api/games") => {
             respond_json(request, StatusCode(200), games_payload(state, &url))
+        }
+        (Method::Get, "/api/catalog/games")
+        | (Method::Get, "/api/catalog")
+        | (Method::Get, "/api/catalog_games") => {
+            respond_json(request, StatusCode(200), catalog_games_payload(state, &url))
+        }
+        (Method::Get, "/api/sources") => {
+            let runtime = state.sources.lock().unwrap();
+            respond_json(request, StatusCode(200), sources_payload(&runtime))
+        }
+        (Method::Post, "/api/sources/add") => {
+            #[derive(Deserialize)]
+            struct AddSource {
+                url: String,
+            }
+            let values: AddSource = match serde_json::from_str(&body) {
+                Ok(values) => values,
+                Err(error) => {
+                    return respond_json(
+                        request,
+                        StatusCode(400),
+                        json!({"ok": false, "error": format!("bad request: {error}")}),
+                    )
+                }
+            };
+            let result = {
+                let _operation = state.source_ops.lock().unwrap();
+                sources::add_source(&values.url)
+            };
+            respond_sources_result(request, state, result)
+        }
+        (Method::Post, "/api/sources/toggle") => {
+            #[derive(Deserialize)]
+            struct ToggleSource {
+                id: String,
+                enabled: bool,
+            }
+            let values: ToggleSource = match serde_json::from_str(&body) {
+                Ok(values) => values,
+                Err(error) => {
+                    return respond_json(
+                        request,
+                        StatusCode(400),
+                        json!({"ok": false, "error": format!("bad request: {error}")}),
+                    )
+                }
+            };
+            let result = {
+                let _operation = state.source_ops.lock().unwrap();
+                sources::toggle_source(&values.id, values.enabled)
+            };
+            respond_sources_result(request, state, result)
+        }
+        (Method::Post, "/api/sources/refresh") => {
+            #[derive(Deserialize)]
+            struct RefreshSource {
+                id: String,
+            }
+            let values: RefreshSource = match serde_json::from_str(&body) {
+                Ok(values) => values,
+                Err(error) => {
+                    return respond_json(
+                        request,
+                        StatusCode(400),
+                        json!({"ok": false, "error": format!("bad request: {error}")}),
+                    )
+                }
+            };
+            let result = {
+                let _operation = state.source_ops.lock().unwrap();
+                sources::refresh_source(&values.id)
+            };
+            respond_sources_result(request, state, result)
+        }
+        (Method::Post, "/api/sources/remove") => {
+            #[derive(Deserialize)]
+            struct RemoveSource {
+                id: String,
+            }
+            let values: RemoveSource = match serde_json::from_str(&body) {
+                Ok(values) => values,
+                Err(error) => {
+                    return respond_json(
+                        request,
+                        StatusCode(400),
+                        json!({"ok": false, "error": format!("bad request: {error}")}),
+                    )
+                }
+            };
+            let result = {
+                let _operation = state.source_ops.lock().unwrap();
+                sources::remove_source(&values.id)
+            };
+            respond_sources_result(request, state, result)
         }
         (Method::Get, "/api/search") => {
             respond_json(request, StatusCode(200), search_payload(state, &url))
@@ -565,7 +671,7 @@ fn games_payload(state: &AppState, url: &str) -> Value {
     let total = filtered.len();
     let limit = query_param(url, "limit")
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(80)
+        .unwrap_or(60)
         .clamp(1, 200);
     let offset = query_param(url, "offset")
         .and_then(|value| value.parse::<usize>().ok())
@@ -589,6 +695,191 @@ fn games_payload(state: &AppState, url: &str) -> Value {
             "ps4": library::ps4_dirs().iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
             "pc": library::pc_dirs().iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
         },
+    })
+}
+
+fn sources_payload(runtime: &sources::SourcesRuntime) -> Value {
+    json!({
+        "sources": runtime.config.sources,
+        "path": sources::config_path().display().to_string(),
+        "enabled_games": runtime.games.len(),
+    })
+}
+
+fn respond_sources_result(
+    request: Request,
+    state: &AppState,
+    result: Result<sources::SourcesConfig>,
+) -> Result<()> {
+    match result {
+        Ok(config) => {
+            let runtime = sources::runtime_from_config(config);
+            let payload = sources_payload(&runtime);
+            *state.sources.lock().unwrap() = runtime;
+            respond_json(
+                request,
+                StatusCode(200),
+                json!({
+                    "ok": true,
+                    "sources": payload["sources"].clone(),
+                    "path": payload["path"].clone(),
+                    "enabled_games": payload["enabled_games"].clone(),
+                }),
+            )
+        }
+        Err(error) => respond_json(
+            request,
+            StatusCode(409),
+            json!({"ok": false, "error": format!("{error:#}")}),
+        ),
+    }
+}
+
+enum CatalogItem<'a> {
+    Local(&'a library::GameInfo),
+    Remote(&'a sources::SourceGame),
+}
+
+impl CatalogItem<'_> {
+    fn title(&self) -> &str {
+        match self {
+            Self::Local(game) => &game.title,
+            Self::Remote(game) => &game.title,
+        }
+    }
+
+    fn platform(&self) -> library::Platform {
+        match self {
+            Self::Local(game) => game.platform,
+            Self::Remote(game) => game.platform,
+        }
+    }
+
+    fn unverified(&self) -> bool {
+        match self {
+            Self::Local(game) => game.unverified,
+            Self::Remote(_) => false,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Local(game) => game_json(game),
+            Self::Remote(game) => source_game_json(game),
+        }
+    }
+}
+
+fn catalog_title_key(title: &str) -> String {
+    title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn catalog_games_payload(state: &AppState, url: &str) -> Value {
+    let local = state.games.lock().unwrap();
+    let remote = state.sources.lock().unwrap();
+    let filter = query_param(url, "platform")
+        .as_deref()
+        .and_then(library::Platform::parse);
+
+    let mut seen_titles: HashSet<String> = local
+        .iter()
+        .map(|game| catalog_title_key(&game.title))
+        .collect();
+    let mut items: Vec<CatalogItem> = local.iter().map(CatalogItem::Local).collect();
+    for game in &remote.games {
+        let key = catalog_title_key(&game.title);
+        if !seen_titles.insert(key) {
+            continue;
+        }
+        items.push(CatalogItem::Remote(game));
+    }
+
+    let counts = json!({
+        "nes": items.iter().filter(|item| item.platform() == library::Platform::Nes).count(),
+        "ps4": items.iter().filter(|item| item.platform() == library::Platform::Ps4).count(),
+        "pc": items.iter().filter(|item| item.platform() == library::Platform::Pc).count(),
+    });
+
+    if let Some(platform) = filter {
+        items.retain(|item| item.platform() == platform);
+    }
+    items.sort_by_cached_key(|item| {
+        (
+            item.unverified(),
+            item.title().to_lowercase(),
+            item.platform().as_str(),
+        )
+    });
+
+    let total = items.len();
+    let limit = query_param(url, "limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(60)
+        .clamp(1, 200);
+    let offset = query_param(url, "offset")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(total);
+    let end = (offset + limit).min(total);
+    let games: Vec<Value> = items[offset..end]
+        .iter()
+        .map(CatalogItem::to_json)
+        .collect();
+
+    json!({
+        "games": games,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "platform": filter.map(|platform| platform.as_str()).unwrap_or("all"),
+        "counts": counts,
+        "dirs": state.dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
+        "library_dirs": {
+            "nes": state.dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
+            "ps4": library::ps4_dirs().iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
+            "pc": library::pc_dirs().iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
+        },
+        "sources": remote.config.sources,
+    })
+}
+
+fn source_game_json(game: &sources::SourceGame) -> Value {
+    let size = if game.file_size.trim().is_empty() {
+        "—".to_string()
+    } else {
+        game.file_size.clone()
+    };
+    json!({
+        "id": game.id,
+        "title": game.title,
+        "platform": game.platform.as_str(),
+        "platform_label": game.platform.label(),
+        "file": "",
+        "folder": game.source_name,
+        "mapper": "",
+        "prg_kb": 0,
+        "chr_kb": 0,
+        "battery": false,
+        "serial": Value::Null,
+        "unverified": false,
+        "manual": false,
+        "runner": Value::Null,
+        "size_kb": 0,
+        "size": size,
+        "cover": Value::Null,
+        "cover_http": Value::Null,
+        "background": Value::Null,
+        "background_http": Value::Null,
+        "remote": true,
+        "source_id": game.source_id,
+        "source_name": game.source_name,
+        "magnet": game.magnet,
+        "file_size": game.file_size,
+        "upload_date": game.upload_date,
     })
 }
 
@@ -634,6 +925,7 @@ fn game_json(game: &library::GameInfo) -> Value {
         "cover_http": cover_http,
         "background": background,
         "background_http": background_http,
+        "remote": false,
     })
 }
 

@@ -5,6 +5,7 @@ mod headless;
 mod library;
 mod runners;
 mod saves;
+mod sources;
 mod store;
 mod ui_server;
 

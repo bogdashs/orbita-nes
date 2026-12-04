@@ -25,9 +25,9 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  games: (offset = 0, limit = 80, platform = "all") =>
+  games: (offset = 0, limit = 60, platform = "all") =>
     request(
-      `/api/games?offset=${offset}&limit=${limit}${
+      `/api/catalog/games?offset=${offset}&limit=${limit}${
         platform && platform !== "all" ? `&platform=${platform}` : ""
       }`,
     ),
@@ -44,6 +44,27 @@ export const api = {
     request("/api/runners", {
       method: "POST",
       body: JSON.stringify({ runners }),
+    }),
+  sources: () => request("/api/sources"),
+  addSource: (url) =>
+    request("/api/sources/add", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }),
+  toggleSource: (id, enabled) =>
+    request("/api/sources/toggle", {
+      method: "POST",
+      body: JSON.stringify({ id, enabled }),
+    }),
+  refreshSource: (id) =>
+    request("/api/sources/refresh", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+  removeSource: (id) =>
+    request("/api/sources/remove", {
+      method: "POST",
+      body: JSON.stringify({ id }),
     }),
   addGame: (game) =>
     request("/api/library/add", {

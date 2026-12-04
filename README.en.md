@@ -116,6 +116,33 @@ Runners / Platforms. See [`runners.example.json`](runners.example.json).
 While an external game is running, Orbita pauses gamepad polling and hotkeys so
 input is not duplicated; controls resume automatically when the game exits.
 
+### Game sources
+
+Settings → Sources accepts Hydra Launcher JSON sources:
+
+```json
+{
+  "name": "My source",
+  "downloads": [
+    {
+      "title": "[PS4] Bloodborne",
+      "platform": "ps4",
+      "uris": ["magnet:?xt=urn:btih:..."],
+      "fileSize": "30 GB",
+      "uploadDate": "2025-01-01"
+    }
+  ]
+}
+```
+
+`platform` is optional: without it Orbita infers the platform from `PS4` / `PS5`,
+`NES` / `Dendy` / `Famicom` tags in the title, otherwise treating the game as
+PC. Sources are stored in `~/.config/orbita/sources.json`; downloaded manifests
+are cached in `~/.cache/orbita/sources/<id>.json`. Games from enabled sources
+appear in the combined library and search immediately; titles that already exist
+locally are not duplicated. For a remote game, Download copies the first magnet
+URI to the clipboard.
+
 ## Controls
 
 ### Library and catalog
@@ -240,6 +267,7 @@ src/
   config.rs            ~/.config/orbita paths and atomic JSON writes
   library.rs           NES/PS4/PC scanner, cache, manual library
   runners.rs           runners.json, {rom} templates and process launch
+  sources.rs           Hydra sources, HTTP, cache and merging
   games.rs             NES covers and cleanup
   saves.rs             battery-save paths and storage
   store.rs             freeware catalog and downloads

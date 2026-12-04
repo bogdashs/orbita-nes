@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, backgroundFor, coverFor } from "./api";
+import { copyToClipboard } from "./clipboard";
+import SourcesSettings from "./SourcesSettings";
 import orbitaLogo from "./assets/orbita-logo.jpg";
 import orbitaMark from "./assets/orbita-mark.jpg";
 import {
@@ -29,8 +31,11 @@ const PLATFORM_FILTERS = [
 
 const PLATFORM_LABELS = { nes: "NES", ps4: "PS4", pc: "PC" };
 
-const CARD_STEP = 150;
-const GAMES_PAGE_SIZE = 80;
+const CARD_WIDTH = 132;
+const CARD_GAP = 18;
+// Keep in sync with .card flex-basis and .track gap in styles.css.
+const CARD_STEP = CARD_WIDTH + CARD_GAP;
+const GAMES_PAGE_SIZE = 60;
 
 function platformLabel(platform) {
   return PLATFORM_LABELS[platform] || "NES";
@@ -40,6 +45,16 @@ function platformMeta(item, tab) {
   const platform = platformLabel(item?.platform);
   if (tab === "catalog") {
     return [platform, item?.author, item?.genre, item?.size]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  if (item?.remote) {
+    return [
+      platform,
+      item.source_name,
+      item.file_size || item.size,
+      item.upload_date,
+    ]
       .filter(Boolean)
       .join(" · ");
   }
@@ -388,7 +403,10 @@ function Carousel({ items, selected, onSelect, onActivate, catalog = false }) {
   const start = Math.max(0, selected - 8);
   const end = Math.min(items.length, selected + 20);
   const visible = items.slice(start, end);
-  const localSelected = selected - start;
+  // The track always travels by the global index. The leading spacer occupies
+  // exactly the space of the cards sliced off the front (including their gaps),
+  // so the visible cards keep their on-screen positions when the window slides.
+  const leadingSpacer = start > 0 ? start * CARD_STEP - CARD_GAP : 0;
 
   const handleWheel = (event) => {
     if (Math.abs(event.deltaY) < Math.abs(event.deltaX)) return;
@@ -403,9 +421,16 @@ function Carousel({ items, selected, onSelect, onActivate, catalog = false }) {
         ref={track}
         className="track"
         style={{
-          transform: `translate3d(${-localSelected * CARD_STEP}px, 0, 0)`,
+          transform: `translate3d(${-selected * CARD_STEP}px, 0, 0)`,
         }}
       >
+        {leadingSpacer > 0 ? (
+          <div
+            className="track-spacer"
+            aria-hidden="true"
+            style={{ width: `${leadingSpacer}px` }}
+          />
+        ) : null}
         {visible.map((item, localIndex) => {
           const index = start + localIndex;
           const active = index === selected;
@@ -440,6 +465,9 @@ function Carousel({ items, selected, onSelect, onActivate, catalog = false }) {
                 <span className="card-unverified" title="Формат не проверен">
                   unverified
                 </span>
+              ) : null}
+              {item.remote ? (
+                <span className="card-size">{item.file_size || item.size}</span>
               ) : null}
               {catalog ? (
                 <span className={`card-status ${status}`}>
@@ -513,6 +541,11 @@ function Menu({
               </span>
             </p>
             <span>{platformMeta(game, "games")}</span>
+            {game.remote ? (
+              <span className="remote-note">
+                источник: {game.source_name} · magnet
+              </span>
+            ) : null}
             {game.manual ? <span className="menu-manual">добавлено вручную</span> : null}
           </div>
         ) : null}
@@ -825,6 +858,12 @@ function Settings({
   onSaveRunners,
   onAddGame,
   showToast,
+  sources,
+  sourcesPath,
+  onAddSource,
+  onToggleSource,
+  onRefreshSource,
+  onRemoveSource,
 }) {
   const [section, setSection] = useState("general");
   return (
@@ -840,6 +879,15 @@ function Settings({
             onClick={() => setSection("general")}
           >
             Общие
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={section === "sources"}
+            className={section === "sources" ? "active" : ""}
+            onClick={() => setSection("sources")}
+          >
+            Источники
           </button>
           <button
             type="button"
@@ -932,6 +980,15 @@ function Settings({
               </div>
             </div>
           </div>
+        ) : section === "sources" ? (
+          <SourcesSettings
+            sources={sources}
+            sourcesPath={sourcesPath}
+            onAdd={onAddSource}
+            onToggle={onToggleSource}
+            onRefresh={onRefreshSource}
+            onRemove={onRemoveSource}
+          />
         ) : (
           <RunnerSettings
             runnerConfig={runnerConfig}
@@ -1068,6 +1125,8 @@ export default function App() {
   const [platformDirs, setPlatformDirs] = useState({});
   const [platformFilter, setPlatformFilter] = useState("all");
   const [runnerConfig, setRunnerConfig] = useState({ runners: [], path: "" });
+  const [sources, setSources] = useState([]);
+  const [sourcesPath, setSourcesPath] = useState("");
   const [gameIndex, setGameIndex] = useState(0);
   const [catalogIndex, setCatalogIndex] = useState(0);
   const [settings, setSettings] = useState({ mute: false, fullscreen: false });
@@ -1138,7 +1197,9 @@ export default function App() {
       const haystack =
         searchScope === "catalog"
           ? normalizeSearch(`${item.title || ""} ${item.author || ""} ${item.genre || ""}`)
-          : normalizeSearch(`${item.title || ""} ${item.file || ""}`);
+          : normalizeSearch(
+              `${item.title || ""} ${item.file || ""} ${item.source_name || ""}`,
+            );
       if (!needle || haystack.includes(needle)) {
         matches.push({ item, sourceIndex });
         if (matches.length >= limit) break;
@@ -1237,13 +1298,14 @@ export default function App() {
     const generation = ++libraryGeneration.current;
     (async () => {
       try {
-        const [gamesData, storeData, settingsData, stateData, runnersData] =
+        const [gamesData, storeData, settingsData, stateData, runnersData, sourcesData] =
           await Promise.all([
             api.games(0, GAMES_PAGE_SIZE, "all"),
             api.store(),
             api.settings(),
             api.state(),
             api.runners(),
+            api.sources().catch(() => ({ sources: [], path: "" })),
           ]);
         if (!alive || generation !== libraryGeneration.current) return;
         const items = gamesData.games || [];
@@ -1256,6 +1318,8 @@ export default function App() {
         setCatalog(storeData.items || []);
         setSettings(settingsData);
         setRunnerConfig(runnersData || { runners: [], path: "" });
+        setSources(sourcesData.sources || []);
+        setSourcesPath(sourcesData.path || "");
         setRunning(stateData.running ? stateData.title : null);
         setRunningPlatform(stateData.platform || null);
         prevRunning.current = !!stateData.running;
@@ -1345,13 +1409,15 @@ export default function App() {
             cover: selectedGame.cover,
             platform: selectedGame.platform,
             unverified: selectedGame.unverified,
+            remote: selectedGame.remote,
           }
         : null;
   const coverMissing =
     !!coverTarget &&
     !coverTarget.cover &&
     coverTarget.platform === "nes" &&
-    !coverTarget.unverified;
+    !coverTarget.unverified &&
+    !coverTarget.remote;
   const coverGameIndex = coverTarget
     ? displayGames.findIndex((game) => game.id === coverTarget.id)
     : -1;
@@ -1515,9 +1581,27 @@ export default function App() {
     setMenuOpen(false);
   }, []);
 
+  const copyMagnet = useCallback(
+    async (game) => {
+      if (!game?.magnet) {
+        showToast("У этой игры нет magnet-ссылки");
+        return;
+      }
+      const copied = await copyToClipboard(game.magnet);
+      showToast(
+        copied ? "Magnet-ссылка скопирована" : "Не удалось скопировать ссылку",
+      );
+    },
+    [showToast],
+  );
+
   const launch = useCallback(
     async (game) => {
       if (!game || busy) return;
+      if (game.remote) {
+        await copyMagnet(game);
+        return;
+      }
       if (game.unverified) {
         showToast("Игра помечена unverified и пока не запускается");
         return;
@@ -1543,7 +1627,7 @@ export default function App() {
         setBusy(false);
       }
     },
-    [busy, running, showToast],
+    [busy, running, showToast, copyMagnet],
   );
 
   const download = useCallback(
@@ -1573,7 +1657,11 @@ export default function App() {
   const confirm = useCallback(() => {
     if (menuOpen || addOpen || running) return;
     if (tab === "games") {
-      launch(selectedGame);
+      if (selectedGame?.remote) {
+        copyMagnet(selectedGame);
+      } else {
+        launch(selectedGame);
+      }
       return;
     }
     if (tab === "catalog" && selectedItem) {
@@ -1601,6 +1689,7 @@ export default function App() {
     selectedItem,
     launch,
     download,
+    copyMagnet,
     showToast,
   ]);
 
@@ -1645,13 +1734,12 @@ export default function App() {
   const changePlatform = useCallback(
     async (value) => {
       if (value === platformFilter || running) return;
+      const previous = platformFilter;
       setPlatformFilter(value);
-      setGames([]);
-      setGamesTotal(0);
-      setGameIndex(0);
       try {
         await loadGames(value);
       } catch (error) {
+        setPlatformFilter(previous);
         showToast(error.message);
       }
     },
@@ -1666,6 +1754,55 @@ export default function App() {
     });
     return result;
   }, []);
+
+  const applySourcesResult = useCallback((result) => {
+    setSources(result.sources || []);
+    if (result.path) setSourcesPath(result.path);
+  }, []);
+
+  const addSource = useCallback(
+    async (url) => {
+      const result = await api.addSource(url);
+      applySourcesResult(result);
+      await loadGames(platformFilter);
+      showToast("Источник добавлен");
+      return result;
+    },
+    [applySourcesResult, loadGames, platformFilter, showToast],
+  );
+
+  const toggleSource = useCallback(
+    async (id, enabled) => {
+      const result = await api.toggleSource(id, enabled);
+      applySourcesResult(result);
+      await loadGames(platformFilter);
+      showToast(enabled ? "Источник включён" : "Источник выключен");
+      return result;
+    },
+    [applySourcesResult, loadGames, platformFilter, showToast],
+  );
+
+  const refreshSource = useCallback(
+    async (id) => {
+      const result = await api.refreshSource(id);
+      applySourcesResult(result);
+      await loadGames(platformFilter);
+      showToast("Источник обновлён");
+      return result;
+    },
+    [applySourcesResult, loadGames, platformFilter, showToast],
+  );
+
+  const removeSource = useCallback(
+    async (id) => {
+      const result = await api.removeSource(id);
+      applySourcesResult(result);
+      await loadGames(platformFilter);
+      showToast("Источник удалён");
+      return result;
+    },
+    [applySourcesResult, loadGames, platformFilter, showToast],
+  );
 
   const addManualGame = useCallback(
     async (game) => {
@@ -1916,6 +2053,12 @@ export default function App() {
           onSaveRunners={saveRunners}
           onAddGame={() => setAddOpen(true)}
           showToast={showToast}
+          sources={sources}
+          sourcesPath={sourcesPath}
+          onAddSource={addSource}
+          onToggleSource={toggleSource}
+          onRefreshSource={refreshSource}
+          onRemoveSource={removeSource}
         />
       ) : (
         <>
@@ -1923,42 +2066,57 @@ export default function App() {
             items={tab === "games" ? displayGames : displayCatalog}
             selected={tab === "games" ? gameIndex : catalogIndex}
             onSelect={selectIndex}
-            onActivate={tab === "games" ? () => launch(selectedGame) : confirm}
+            onActivate={confirm}
             catalog={tab === "catalog"}
           />
 
-          <section className="hero" key={`${tab}-${activeItem?.id || "empty"}`}>
+          <section className="hero">
             {activeItem ? (
               <>
-                <div className="hero-platforms">
-                  <span
-                    className={`platform-badge platform-${activeItem.platform || "nes"}`}
-                  >
-                    {platformLabel(activeItem.platform)}
-                  </span>
-                  {activeItem.unverified ? (
-                    <span className="platform-warning">unverified</span>
-                  ) : null}
+                <div
+                  className="hero-copy"
+                  key={`${tab}-${activeItem.id || "item"}`}
+                >
+                  <div className="hero-platforms">
+                    <span
+                      className={`platform-badge platform-${activeItem.platform || "nes"}`}
+                    >
+                      {platformLabel(activeItem.platform)}
+                    </span>
+                    {activeItem.unverified ? (
+                      <span className="platform-warning">unverified</span>
+                    ) : null}
+                  </div>
+                  <h1>{displayTitle(activeItem.title)}</h1>
+                  <p className="meta">{platformMeta(activeItem, tab)}</p>
                 </div>
-                <h1>{displayTitle(activeItem.title)}</h1>
-                <p className="meta">{platformMeta(activeItem, tab)}</p>
                 <div className="actions">
                   {tab === "games" ? (
-                    <Cta
-                      onClick={() => launch(selectedGame)}
-                      disabled={!!running || busy || !!selectedGame?.unverified}
-                      icon={<PlayIcon />}
-                    >
-                      {selectedGame?.unverified
-                        ? "Не поддерживается"
-                        : running
-                          ? `Игра запущена${
-                              runningPlatform
-                                ? ` · ${platformLabel(runningPlatform)}`
-                                : ""
-                            }`
-                          : "Играть"}
-                    </Cta>
+                    selectedGame?.remote ? (
+                      <Cta
+                        onClick={() => copyMagnet(selectedGame)}
+                        disabled={busy || !selectedGame.magnet}
+                        icon={<DownloadIcon />}
+                      >
+                        {selectedGame.magnet ? "Скачать" : "Нет ссылки"}
+                      </Cta>
+                    ) : (
+                      <Cta
+                        onClick={() => launch(selectedGame)}
+                        disabled={!!running || busy || !!selectedGame?.unverified}
+                        icon={<PlayIcon />}
+                      >
+                        {selectedGame?.unverified
+                          ? "Не поддерживается"
+                          : running
+                            ? `Игра запущена${
+                                runningPlatform
+                                  ? ` · ${platformLabel(runningPlatform)}`
+                                  : ""
+                              }`
+                            : "Играть"}
+                      </Cta>
+                    )
                   ) : catalogAction ? (
                     <Cta
                       onClick={catalogAction.action}
@@ -1970,7 +2128,7 @@ export default function App() {
                   ) : null}
                   <button
                     type="button"
-                    className="circle-button"
+                    className={`circle-button ${menuOpen ? "is-open" : ""}`}
                     aria-label="Дополнительно"
                     onClick={() => setMenuOpen((value) => !value)}
                   >
@@ -1985,15 +2143,17 @@ export default function App() {
               </>
             ) : (
               <>
-                <h1>
-                  {platformFilter === "all"
-                    ? "Игр пока нет"
-                    : `Нет игр · ${platformLabel(platformFilter)}`}
-                </h1>
-                <p className="meta">
-                  NES: roms/nes · PS4: roms/ps4 · PC: games/pc — или добавь
-                  игру вручную
-                </p>
+                <div className="hero-copy" key="empty">
+                  <h1>
+                    {platformFilter === "all"
+                      ? "Игр пока нет"
+                      : `Нет игр · ${platformLabel(platformFilter)}`}
+                  </h1>
+                  <p className="meta">
+                    NES: roms/nes · PS4: roms/ps4 · PC: games/pc — или добавь
+                    игру вручную
+                  </p>
+                </div>
                 <div className="actions">
                   <Cta onClick={() => setAddOpen(true)} icon={<PlusIcon />}>
                     Добавить игру

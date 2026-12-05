@@ -471,10 +471,8 @@ fn walk_pc(
 
     if !is_root && candidates.is_empty() {
         if let Some(setup) = find_repack_setup(dir) {
-            if has_repack_marker(dir) || !has_pc_candidate(dir, 0) {
-                insert_pc_installer(dir, &setup, entries);
-                return;
-            }
+            insert_pc_installer(dir, &setup, entries);
+            return;
         }
     }
 
@@ -622,41 +620,6 @@ pub(crate) fn find_repack_setup(dir: &Path) -> Option<PathBuf> {
         )
     });
     candidates.into_iter().next()
-}
-
-fn has_repack_marker(dir: &Path) -> bool {
-    let Ok(read) = fs::read_dir(dir) else {
-        return false;
-    };
-    read.flatten().any(|entry| {
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        (name.starts_with("fg-") && name.ends_with(".bin"))
-            || name.contains("setup-fitgirl")
-            || (name.ends_with(".bin") && name.contains("setup"))
-    })
-}
-
-fn has_pc_candidate(dir: &Path, depth: usize) -> bool {
-    if depth > 3 {
-        return false;
-    }
-    let Ok(read) = fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in read.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if skip_entry(&name) {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_file() && is_pc_candidate(&path) {
-            return true;
-        }
-        if path.is_dir() && has_pc_candidate(&path, depth + 1) {
-            return true;
-        }
-    }
-    false
 }
 
 fn top_level_size_kb(dir: &Path) -> u64 {
@@ -2328,7 +2291,28 @@ mod tests {
         fs::write(dir.join("fg-01.bin"), b"data").unwrap();
         let setup = find_repack_setup(&dir).unwrap();
         assert_eq!(setup.file_name().unwrap(), "setup.exe");
-        assert!(has_repack_marker(&dir));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repack_installer_wins_over_bonus_exes() {
+        let root = std::env::temp_dir().join(format!("orbita-repack-bonus-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("Papers Please");
+        let bonus = dir.join("six_degrees_of_sabotage_pc");
+        fs::create_dir_all(&bonus).unwrap();
+        fs::write(dir.join("setup_papers_please.exe"), b"MZ").unwrap();
+        fs::write(bonus.join("Six Degrees of Sabotage.exe"), b"MZ").unwrap();
+
+        let mut entries = HashMap::new();
+        walk_pc(&root, 0, true, &mut entries);
+        let games: Vec<&GameInfo> = entries.values().collect();
+        assert_eq!(games.len(), 1);
+        assert!(games[0].installer);
+        assert_eq!(
+            games[0].path.file_name().unwrap(),
+            "setup_papers_please.exe"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -110,7 +110,17 @@ fi
 
 is_system_folder() {
     case "$1" in
-        "common files"|"windows"|"windows nt"|"internet explorer"|"windows media player"|"windows mail"|"wine"|"wine mono"|"wine gecko"|"mono"|"gecko"|"dotnet"|"microsoft"|"microsoft.net"|"microsoft sdks"|"microsoft visual studio"|"msbuild"|"reference assemblies"|"uninstall"|"temp")
+        "common files"|"windows"|"windows nt"|"internet explorer"|"windows media player"|"windows mail"|"wine"|"wine mono"|"wine gecko"|"mono"|"gecko"|"dotnet"|"dotnetfx"|"microsoft"|"microsoft.net"|"microsoft sdks"|"microsoft visual studio"|"msbuild"|"reference assemblies"|"uninstall"|"temp"|"openal"|"directx"|"redist"|"redistributables"|"vrclient"|"openxr"|"proton_shortcuts"|"programdata"|"users"|"system volume information")
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+is_system_path() {
+    lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    case "/$lower/" in
+        */windows/*|*/windows\ nt/*|*/users/*|*/programdata/*|*/openal/*|*/directx/*|*/redist/*|*/redistributables/*|*/vrclient/*|*/openxr/*|*/proton_shortcuts/*|*/common\ files/*|*/internet\ explorer/*|*/windows\ media\ player/*|*/windows\ mail/*|*/reference\ assemblies/*|*/msbuild/*|*/uninstall/*|*/temp/*|*/dotnet/*|*/mono/*|*/gecko/*)
             return 0
             ;;
     esac
@@ -120,15 +130,93 @@ is_system_folder() {
 is_installer_exe() {
     name=$(basename "$1" | tr '[:upper:]' '[:lower:]')
     case "$name" in
-        setup*|*setup*|unins*|*unins*|*crashhandler*|vcredist*|*vcredist*|dxsetup*|dxwebsetup*|quicksfv*|*installer*)
+        setup*|*setup*|unins*|*unins*|*crashpad*|*crashhandler*|*crashreport*|*crashsender*|vcredist*|*vcredist*|*redist*|dxsetup*|dxwebsetup*|*oalinst*|dotnetfx*|*dotnetfx*|*ue4prereq*|*prereq*|quicksfv*|*installer*)
             return 0
             ;;
     esac
     return 1
 }
 
+# Pick the most likely game executable. Python is already required by umu;
+# the shell branch keeps the wrapper usable if it is temporarily missing.
 find_main_exe() {
-    find "$1" -maxdepth 3 -type f -iname '*.exe' -printf '%s %p\n' 2>/dev/null |
+    root="$1"
+    title="${2:-$(basename "$1")}"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$root" "$title" <<'PY'
+import os
+import re
+import sys
+
+root = sys.argv[1]
+title = re.sub(r'[^a-z0-9]+', '', sys.argv[2].lower()) if len(sys.argv) > 2 else ''
+bad_parts = (
+    'unins', 'setup', 'install', 'redist', 'dxsetup', 'dxwebsetup',
+    'crashpad', 'crashhandler', 'crashreport', 'crashsender', 'oalinst',
+    'ue4prereq', 'prereq', 'vcredist', 'dotnetfx', 'quicksfv',
+)
+suspicious = ('launcher', 'server', 'config', 'helper', 'updater', 'reporter')
+prune = {'windows', 'users', 'programdata', 'openal', 'directx', 'redist',
+         'redistributables', 'vrclient', 'openxr', 'proton_shortcuts',
+         'internet explorer', 'common files', 'wine', 'mono', 'gecko'}
+best = None
+
+def norm(value):
+    return re.sub(r'[^a-z0-9]+', '', value.lower())
+
+def common_prefix(left, right):
+    count = 0
+    for a, b in zip(left, right):
+        if a != b:
+            break
+        count += 1
+    return count
+
+for dirpath, dirs, files in os.walk(root):
+    depth = dirpath[len(root):].count(os.sep)
+    if depth > 5:
+        dirs[:] = []
+        continue
+    dirs[:] = [d for d in dirs if d.lower() not in prune]
+    for name in files:
+        lower = name.lower()
+        if not lower.endswith('.exe'):
+            continue
+        if any(part in lower for part in bad_parts):
+            continue
+        path = os.path.join(dirpath, name)
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        if size <= 0:
+            continue
+        stem = norm(os.path.splitext(name)[0])
+        score = min(size // (8 * 1024 * 1024), 30)
+        if title:
+            if stem == title:
+                score += 100
+            elif stem.startswith(title) or title.startswith(stem):
+                score += 60
+            elif common_prefix(stem, title) >= 4:
+                score += 20
+        path_lower = path.lower()
+        if '/binaries/win64/' in path_lower or '\\binaries\\win64\\' in path_lower:
+            score += 60
+        if lower.endswith('win64-shipping.exe'):
+            score += 80
+        if any(part in lower for part in suspicious):
+            score -= 80
+        score -= depth * 5
+        if best is None or score > best[0]:
+            best = (score, path)
+
+if best:
+    print(best[1])
+PY
+        return
+    fi
+    find "$root" -maxdepth 5 -type f -iname '*.exe' -printf '%s %p\n' 2>/dev/null |
         while IFS= read -r line; do
             size=${line%% *}
             file=${line#* }
@@ -141,39 +229,107 @@ find_main_exe() {
         cut -d' ' -f2-
 }
 
+snapshot_install_dirs() {
+    SNAPSHOT="$CACHE_ROOT/install_snapshot_$GAME_ID"
+    rm -rf "$SNAPSHOT"
+    mkdir -p "$SNAPSHOT"
+    scan_install_dirs > "$SNAPSHOT/before.txt"
+}
+
+scan_install_dirs() {
+    drive="$WINE_PREFIX/drive_c"
+    [ -d "$drive" ] || return 0
+    find "$drive" -mindepth 1 -maxdepth 4 \
+        \( -path "$drive/windows" -o -path "$drive/users" -o -path "$drive/ProgramData" \) -prune \
+        -o -type d -print 2>/dev/null | sort -u
+}
+
+add_install_candidate() {
+    path="$1"
+    depth="${2:-0}"
+    [ -d "$path" ] || return 0
+    [ "$depth" -le 5 ] || return 0
+    is_system_path "$path" && return 0
+    name=$(basename "$path")
+    lower=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
+    is_system_folder "$lower" && return 0
+
+    # A real game folder usually has a direct .exe. Containers such as
+    # `Games`, `GOG Games` or a launcher folder do not, so recurse into their
+    # children instead of moving the whole container into the library.
+    direct=0
+    for file in "$path"/*; do
+        [ -f "$file" ] || continue
+        case "$(printf '%s' "$file" | tr '[:upper:]' '[:lower:]')" in
+            *.exe)
+                if ! is_installer_exe "$file"; then
+                    direct=1
+                    break
+                fi
+                ;;
+        esac
+    done
+    if [ "$direct" = "1" ]; then
+        exe=$(find_main_exe "$path" "$TITLE")
+        [ -n "$exe" ] || return 0
+        printf '%s\n' "$path" >> "$SNAPSHOT/candidates.txt"
+        return 0
+    fi
+    for child in "$path"/*; do
+        [ -d "$child" ] || continue
+        add_install_candidate "$child" $((depth + 1))
+    done
+}
+
+safe_game_name() {
+    name=$(printf '%s' "$TITLE" | tr '/\\:*?"<>|' '________' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$name" ] || name="OrbitaGame"
+    printf '%s\n' "$name"
+}
+
 move_installed_games() {
     MOVE_FAILED=0
     MOVED=0
     [ -d "$GAMES_DIR" ] || mkdir -p "$GAMES_DIR"
-    for root in \
-        "$WINE_PREFIX/drive_c/Games" \
-        "$WINE_PREFIX/drive_c/Program Files" \
-        "$WINE_PREFIX/drive_c/Program Files (x86)"
-    do
-        [ -d "$root" ] || continue
-        for child in "$root"/*; do
-            [ -d "$child" ] || continue
-            name=$(basename "$child")
-            lower=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
-            is_system_folder "$lower" && continue
-            exe=$(find_main_exe "$child")
-            [ -n "$exe" ] || continue
-            target="$GAMES_DIR/$name"
-            suffix=2
-            while [ -e "$target" ]; do
-                target="$GAMES_DIR/$name-$suffix"
-                suffix=$((suffix + 1))
-            done
-            if mv "$child" "$target" 2>/dev/null; then
-                MOVED=$((MOVED + 1))
-                touch "$target/.orbita-source-complete" 2>/dev/null || true
-                echo "Orbita: moved installed game $child -> $target" >&2
-            else
-                echo "Orbita: cannot move installed game $child" >&2
-                MOVE_FAILED=1
-            fi
+    scan_install_dirs > "$SNAPSHOT/after.txt"
+    comm -13 "$SNAPSHOT/before.txt" "$SNAPSHOT/after.txt" > "$SNAPSHOT/new.txt"
+    if [ -d "$WINE_PREFIX/drive_c/OrbitaTarget" ]; then
+        printf '%s\n' "$WINE_PREFIX/drive_c/OrbitaTarget" >> "$SNAPSHOT/new.txt"
+    fi
+    sort -u "$SNAPSHOT/new.txt" > "$SNAPSHOT/new-sorted.txt"
+    : > "$SNAPSHOT/candidates.txt"
+    while IFS= read -r path; do
+        add_install_candidate "$path"
+    done < "$SNAPSHOT/new-sorted.txt"
+    if [ ! -s "$SNAPSHOT/candidates.txt" ]; then
+        return 0
+    fi
+    awk '{ print length($0), $0 }' "$SNAPSHOT/candidates.txt" |
+        sort -n |
+        cut -d' ' -f2- > "$SNAPSHOT/candidates-sorted.txt"
+    while IFS= read -r path; do
+        [ -d "$path" ] || continue
+        exe=$(find_main_exe "$path" "$TITLE")
+        [ -n "$exe" ] || continue
+        name=$(basename "$path")
+        if [ "$name" = "OrbitaTarget" ]; then
+            name=$(safe_game_name)
+        fi
+        target="$GAMES_DIR/$name"
+        suffix=2
+        while [ -e "$target" ]; do
+            target="$GAMES_DIR/$name-$suffix"
+            suffix=$((suffix + 1))
         done
-    done
+        if mv "$path" "$target" 2>/dev/null; then
+            MOVED=$((MOVED + 1))
+            touch "$target/.orbita-source-complete" 2>/dev/null || true
+            echo "Orbita: moved installed game $path -> $target" >&2
+        else
+            echo "Orbita: cannot move installed game $path" >&2
+            MOVE_FAILED=1
+        fi
+    done < "$SNAPSHOT/candidates-sorted.txt"
 }
 
 collect_z_installs() {
@@ -197,7 +353,7 @@ collect_z_installs() {
                 case "$path" in
                     "$WINE_PREFIX"/*) continue ;;
                 esac
-                exe=$(find_main_exe "$path")
+                exe=$(find_main_exe "$path" "$TITLE")
                 [ -n "$exe" ] || continue
                 printf '%s\n' "$exe" >> "$RESULT_FILE"
             done
@@ -211,6 +367,10 @@ collect_z_installs() {
 
 RUN_GAME="$GAME"
 STAGE=""
+RUN_ARGS="${ORBITA_GAME_ARGS:-}"
+if [ "$INSTALLER" = "1" ] && [ -z "$RUN_ARGS" ]; then
+    RUN_ARGS='/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR=C:\OrbitaTarget'
+fi
 if [ "$INSTALLER" = "1" ]; then
     # FitGirl/Igruha/Inno installers often use ANSI paths and cannot find
     # data.bin if the repack lives in a Cyrillic directory. Stage symlinks in
@@ -229,13 +389,26 @@ if [ "$INSTALLER" = "1" ]; then
     else
         cd "$GAME_DIR" 2>/dev/null || true
     fi
+    snapshot_install_dirs
 fi
 
 if [ -x "$UMU" ]; then
-    "$UMU" "$RUN_GAME"
+    if [ -n "$RUN_ARGS" ]; then
+        # Deliberate word splitting: callers pass a simple space-separated
+        # argument list (e.g. silent installer flags).
+        # shellcheck disable=SC2086
+        "$UMU" "$RUN_GAME" $RUN_ARGS
+    else
+        "$UMU" "$RUN_GAME"
+    fi
     STATUS=$?
 else
-    "$PROTON/proton" run "$RUN_GAME"
+    if [ -n "$RUN_ARGS" ]; then
+        # shellcheck disable=SC2086
+        "$PROTON/proton" run "$RUN_GAME" $RUN_ARGS
+    else
+        "$PROTON/proton" run "$RUN_GAME"
+    fi
     STATUS=$?
 fi
 
@@ -255,11 +428,9 @@ if [ "$INSTALLER" = "1" ]; then
     move_installed_games
     if [ "${MOVE_FAILED:-0}" = "0" ] && { [ "${MOVED:-0}" -gt 0 ] || [ -s "${RESULT_FILE:-}" ]; }; then
         touch "$GAME_DIR/.orbita-installed" 2>/dev/null || true
-    fi
-    if [ "${MOVE_FAILED:-0}" = "1" ]; then
-        echo "Orbita: keeping temporary prefix because a game could not be moved: $TEMP_ROOT" >&2
+        rm -rf "$TEMP_ROOT" "$SNAPSHOT"
     else
-        rm -rf "$TEMP_ROOT"
+        echo "Orbita: keeping temporary prefix; no installed game was moved: $TEMP_ROOT" >&2
     fi
     if [ -n "$STAGE" ]; then
         rm -rf "$STAGE"

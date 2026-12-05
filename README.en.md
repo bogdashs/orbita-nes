@@ -138,6 +138,16 @@ prefix.
   temporary prefix; Orbita scans `games/pc`, and for `Z:` installs uses the
   saved install-result paths.
 
+The runner is not tied to specific install folders such as `C:\Games` or
+`C:\GOG Games`. The installer gets `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+/SP-` and `/DIR=C:\OrbitaTarget`; a snapshot of `drive_c` is taken before the
+install and diffed afterwards. Every new folder containing a main `.exe` is
+moved into `games/pc`, while containers such as `Games` or `Program Files` are
+expanded down to the actual game folder. If `innoextract` is installed and
+`setup.exe` is a regular Inno Setup (including GOG), the game is extracted
+without Wine. If nothing is found, the temporary prefix is kept so installed
+files are not lost.
+
 The installed game then launches in the normal game profile with DXVK/VKD3D
 and esync/fsync. If `umu-run` is absent, the runner falls back to plain
 `proton run`. Put it at `~/.local/share/orbita/umu/umu-run` (the GitHub

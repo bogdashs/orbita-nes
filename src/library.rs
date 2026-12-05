@@ -742,6 +742,13 @@ fn pc_candidate_rank(dir: &Path, path: &Path) -> u64 {
     ) {
         score = score.saturating_sub(80);
     }
+    let path_lower = path.to_string_lossy().to_ascii_lowercase();
+    if path_lower.contains("/binaries/win64/") || path_lower.contains("\\binaries\\win64\\") {
+        score += 60;
+    }
+    if name.to_ascii_lowercase().ends_with("win64-shipping.exe") {
+        score += 80;
+    }
     // A main game binary is usually much larger than helper tools. Keep this
     // below the name match so `Game.exe` still wins over a huge launcher.
     let size = fs::metadata(path)
@@ -776,7 +783,10 @@ fn pc_launch_title(dir: &Path, stem: &str) -> String {
         .unwrap_or_default();
     if !stem_key.is_empty() && !folder_key.is_empty() {
         if let Some(suffix) = stem_key.strip_prefix(&folder_key) {
-            if matches!(suffix, "" | "32" | "64" | "x86" | "x64" | "win32" | "win64") {
+            if matches!(
+                suffix,
+                "" | "32" | "64" | "x86" | "x64" | "win32" | "win64" | "original"
+            ) {
                 return title_from_path(dir);
             }
         }
@@ -803,6 +813,8 @@ fn pc_exe_risk(name: &str, size: u64) -> PcExeRisk {
         || name.contains("crashsender")
         || name.contains("quicksfv")
         || name.contains("redist")
+        || name.contains("ue4prereq")
+        || name.contains("prereq")
         || name.starts_with("dxsetup")
         || name.starts_with("dxwebsetup")
         || name.starts_with("oalinst")
@@ -2134,6 +2146,21 @@ mod tests {
         let game = entries.values().next().unwrap();
         assert_eq!(game.title, "Prison Architect");
         assert!(game.launch_flags.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pc_launch_prefers_hotline_game_over_launcher() {
+        let root = std::env::temp_dir().join(format!("orbita-pc-hotline-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("Hotline Miami");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("HotlineMiami_Original.exe"), vec![0u8; 64 * 1024]).unwrap();
+        fs::write(dir.join("HotlineGL.exe"), vec![0u8; 32 * 1024]).unwrap();
+        fs::write(dir.join("HotlineLauncher.exe"), vec![0u8; 16 * 1024]).unwrap();
+        fs::write(dir.join("unins000.exe"), vec![0u8; 10]).unwrap();
+        let launch = pc_launch_path(&dir).unwrap();
+        assert_eq!(launch.file_name().unwrap(), "HotlineMiami_Original.exe");
         let _ = fs::remove_dir_all(&root);
     }
 

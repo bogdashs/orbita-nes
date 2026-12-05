@@ -2129,13 +2129,19 @@ fn finalize_source_download(
         library::Platform::Pc => {
             for _ in 0..3 {
                 prepare_pc_download(destination);
-                if let Ok(launcher) = ensure_pc_launcher(destination) {
-                    // The library scanner may prefer an AppImage over the
-                    // generated start.sh wrapper. Use the scanner's candidate
-                    // so the status id matches the scanned game.
-                    let launch = library::pc_launch_path(destination).unwrap_or(launcher);
+                if let Some(exe) = find_portable_game_exe(destination) {
+                    let launch = library::pc_launch_path(destination).unwrap_or(exe);
                     let game_id = library::id_for(&launch);
                     return Ok((launch, game_id));
+                }
+                // A setup.exe means this is an installer, not a portable
+                // folder. Do not hide it behind a generated start.sh.
+                if library::find_repack_setup(destination).is_none() {
+                    if let Ok(launcher) = ensure_pc_launcher(destination) {
+                        let launch = library::pc_launch_path(destination).unwrap_or(launcher);
+                        let game_id = library::id_for(&launch);
+                        return Ok((launch, game_id));
+                    }
                 }
                 if !extract_one_archive(destination)? {
                     break;
@@ -2149,6 +2155,15 @@ fn finalize_source_download(
                 );
             }
             if let Some(setup) = library::find_repack_setup(destination) {
+                if try_extract_inno_setup(&setup, destination) {
+                    prepare_pc_download(destination);
+                    if let Ok(launcher) = ensure_pc_launcher(destination) {
+                        let launch = library::pc_launch_path(destination).unwrap_or(launcher);
+                        let _ = std::fs::remove_file(&setup);
+                        let game_id = library::id_for(&launch);
+                        return Ok((launch, game_id));
+                    }
+                }
                 eprintln!(
                     "ui: downloaded repack installer {}; it can be installed from the library",
                     setup.display()
@@ -2421,6 +2436,69 @@ fn run_extract_command(mut command: Command, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn find_portable_game_exe(root: &Path) -> Option<PathBuf> {
+    let binary = find_pc_binary(root)?;
+    let is_exe = binary
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+    let size = std::fs::metadata(&binary)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    (is_exe && size > 15 * 1024 * 1024).then_some(binary)
+}
+
+/// GOG/Inno offline installers are plain Inno Setup archives. When
+/// `innoextract` is installed we can unpack them without Wine; if the archive
+/// uses FreeArc external volumes or an unknown format, `--list`/extract fails
+/// and the caller falls back to the Wine installer path.
+fn try_extract_inno_setup(setup: &Path, destination: &Path) -> bool {
+    let available = Command::new("innoextract")
+        .arg("--version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    if !available {
+        return false;
+    }
+    let list = Command::new("innoextract")
+        .arg("--list")
+        .arg(setup)
+        .output();
+    let Ok(list) = list else {
+        return false;
+    };
+    if !list.status.success() {
+        return false;
+    }
+    let extract = Command::new("innoextract")
+        .arg("-e")
+        .arg("-d")
+        .arg(destination)
+        .arg(setup)
+        .output();
+    match extract {
+        Ok(output) if output.status.success() => {
+            eprintln!("ui: extracted native Inno Setup {}", setup.display());
+            true
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!(
+                "ui: innoextract failed for {}: {}",
+                setup.display(),
+                stderr.trim()
+            );
+            false
+        }
+        Err(error) => {
+            eprintln!("ui: cannot run innoextract: {error}");
+            false
+        }
+    }
+}
+
 fn ensure_pc_launcher(destination: &Path) -> Result<PathBuf> {
     let direct = destination.join("start.sh");
     if direct.is_file() && !library::is_installer_script(&direct) {
@@ -2520,7 +2598,18 @@ fn find_pc_binary(root: &Path) -> Option<PathBuf> {
             if is_executable(path) {
                 score += 5;
             }
-            score
+            let path_lower = path.to_string_lossy().to_lowercase();
+            if path_lower.contains("/binaries/win64/") || path_lower.contains("\\binaries\\win64\\")
+            {
+                score += 40;
+            }
+            if name.ends_with("win64-shipping") {
+                score += 40;
+            }
+            let size = std::fs::metadata(path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            score + (size / (16 * 1024 * 1024)).min(20) as i32
         })
 }
 
